@@ -91,9 +91,10 @@ Diffulex 将扩散块、块上下文边界和请求生命周期拆成三个正�
 1. **历史 KV 搬运成本按块宽摊薄**：
    * AR 每步只生成 1 个 token，每换入 1 页历史 KV 仅服务于 1 个 query token，PCIe 带宽极易成为瓶颈；
    * MultiBD 每步对长度 `buffer_size × block_size` 的连续窗口（如 4×32 = 128 tokens）执行一次前向，同一份换入的历史 KV 被整块窗口共同复用，等价于将历史 KV 的传输/算力比摊薄数十倍，计算窗口也随之拉长，更容易完全掩盖异步预取延迟。
-2. **块提交语义天然给出确定性 Writeback 与零代价驱逐**：
+2. **块提交语义天然给出确定性 Writeback 与可恢复驱逐**：
    * 当块从 `TO_CACHE` 转移到 `IN_CACHE` 时，其对应的 KV 页内容即永久只读不可变。控制面可以在该步立即派发一次异步 D2H writeback 到 Host DRAM 备份；
-   * 后续显存页紧张时，只需回收 GPU 物理页（`evict`），不必像 Diffulex 当前 `preempt()` 那样销毁整条请求的上下文并重算前缀。
+   * 后续显存页紧张时，可以回收 GPU 物理页（`evict`），不必像 Diffulex 当前 `preempt()` 那样销毁整条请求的上下文并重算前缀；但 Diffulex attention 会读取完整 `context_len`，因此**被调度请求的所有页都必须在 compute 前驻留**。planner 现在固定这些页，驱逐只作用于本轮未调度的空闲请求，keep-last-N 不再用于执行路径。
+   * 源码依据：`diffulex_kernel/python/chunked_prefill_triton.py:161-169` 按 `context_len` 全量遍历 page table；decode 与 prefill 共用该 kernel，不能假设只读活跃窗口。
 3. **Active 块生命周期多步驻留，预取窗口高度可预测**：
    * MultiBD 中一个块往往需要多步去噪才能完成，且下一个待恢复或滑动预取的请求/前缀页表在 C++ 控制面完全可见；结合 `BuddyBlockAllocator` 的连续物理页分配与 `BlockLoadPlan` 式的分段合并描述，可以把碎片化小页 H2D 合并成大粒度连续拷贝，打满 PCIe Gen4 有效带宽。
 
@@ -128,7 +129,7 @@ diffulex-ctrl/
 1. **强类型与不变量**：定义 `ReqId`、`BlockId`、`PageId`、`SlotId` 显式结构体避免参数混传；`BlockBuffer` 内部维护 `active_count`、`to_cache_count`、`in_cache_count`、`valid_count` 与每块 `mask_count`，把 Diffulex 中的 $O(N)$ 扫描降为 $O(1)$ 增量更新。
 2. **双层页生命周期（VRAM ↔ Host DRAM）**：
    * 每个逻辑页记录 `gpu_page_id`（`-1` 表示仅在 Host）、`host_slot_id`、`dirty_writeback`、`pinned_for_step` 与 `in_flight_prefetch` 标志；
-   * 只有处于 `IN_CACHE` 且已完成 D2H 备份的只读页才允许被零代价驱逐（`evict_gpu_page`），取代粗暴的整条请求重算。
+   * 只有处于 `IN_CACHE`、已完成 D2H 备份、且不被下一步调度需求引用的只读页才允许被零代价驱逐（`evict_gpu_page`），取代粗暴的整条请求重算。
 3. **一次跨边界产出完整调度清单**：
    * `Scheduler::step()` 一次性输出 `StepBatchPlan`：
      * 扁平化连续数组：`input_ids`、`positions`、`slot_mapping`、`context_lens`、`cu_seqlens_q/k`、`valid_slices`、`status_table`、`prefix_lens`、`padded_prefix_lens`、`page_tables`；
@@ -142,3 +143,187 @@ diffulex-ctrl/
   * **M2（KV Prefetch 计划器与离线评估，本机可完成）**：实现 `KvPrefetchPlan`（Writeback/Evict/Prefetch）、`StepMetadata` 一次打包与离散延迟/带宽模拟器（对比 AR vs MultiBD 在不同 PCIe 带宽与 VRAM 预算下的 stall 占比），以及 C++ vs Python 调度器微基准。
   * **M3（Pybind11 绑定与 Diffulex 插件层）**：通过极窄 Pybind11 边界（零拷贝缓冲视图 + `gil_scoped_release`）与独立 `copy_stream` 接入 `DiffulexEngine`。
   * **M4（3090/4090 单卡实测）**：在 SDAR / MBD-SDAR 模型上对比原版 Diffulex Python 调度 vs `diffulex-ctrl` C++ 控制面 + KV Prefetch（4K / 16K / 32K 受限显存），给出真实加速比与带宽统计。
+
+### 5.4 实施进度（2026-12-12）
+
+* **M1 已完成**：`types`、FIFO/Buddy 分配器、分页 KV 表（引用计数 + 链式前缀哈希）、增量计数 `BlockBuffer`、`RequestState` 状态机（padded prompt、提交滑窗、EOS/长度截断、preempt-rebuild 恢复）、页耗尽抢占调度器。
+* **M2 已完成**：`StepMetadata` 单步打包并与 Diffulex `_prepare_prefill_req` / `_prepare_decode_req` 逐字段对拍；两阶段 `KvPrefetchPlan`（Writeback/Evict/Prefetch、主机页槽、页级去重，M3.6 起改为按需驻留）；步离散 PCIe/VRAM 模拟器；C++/Python 调度微基准。
+* **验证**：CTest 单测覆盖前缀缓存、padded prompt、EOS、取消、抢占恢复、双请求乱序完成、KV 页耗尽、主机页容量与共享页去重；与 `refs/Diffulex` 在 `basic`、`shared`、`padded`、`eos` 四组场景的请求状态、块状态、页表与单步元数据全部一致。
+* **M3 适配层已完成（2026-12-12）**：
+  * Pybind11 薄边界 `Engine`/`Request`/`ScheduleBatch`/`StepBatch`，`schedule`、
+    `postprocess`、`plan` 在 C++ 内执行并释放 GIL；
+  * `StepBatch` 的 `input_ids`、`slot_mapping`、`page_tables`、KV segment 等字段
+    以 NumPy 视图零拷贝导出，并由 `StepBatch` 持有底层内存生命周期；
+  * 主机页槽改由 `PageTable` 持有，页引用归零时自动回收；planner 的
+    `plan()/complete()` 明确区分 in-flight 与完成态；
+  * `KvCopyStream` 使用独立 CUDA copy stream，prefetch 与 writeback 分别记录事件，
+    计算流只等待 prefetch；连续整页段在 Python 侧合并为单次 DMA，CPU 环境同步退化；
+  * 新增 `ControlPlane` 单步编排入口与 `sample_output_to_step_output` 桥接，
+    按 Diffulex `SampleOutputBase` 的 accepted/sampled/writes/state 四类 map
+    生成 C++ `StepOutput`；
+  * 新增不依赖 GPU 的 Python CTest，覆盖零拷贝视图、页槽回收、CPU DMA、
+    `StepBatch` 静态缓冲区写入、完整控制面 fake runner 回路，以及
+    `ControlPlane` → `KvCopyStream` 的 CPU KV 搬运。
+  * 新增 `DiffulexKvOffload` / `DiffulexKvOffloadHook` sidecar：Diffulex 继续
+    持有 `DllmReq` 状态机，C++ 只负责页表、传输计划与主机页槽。
+  * `canonical_kv_layers` 适配 `unified` 与 `distinct` 两种 KV 布局；
+    distinct 的 K cache 为 6 维，单独按页/序列维重排。
+  * 新增 `prepare_from_step_batch`：把 C++ `StepBatch` 的扁平 NumPy 视图
+    写入 Diffulex 静态缓冲区，并复用 `set_attn_metadata` /
+    `init_multi_block` 尾部；CPU fake runner 集成测试已覆盖字段与 dtype，
+    另有可选测试以同一确定性 sampler 同步驱动参考 scheduler 与 C++
+    `ControlPlane`，在 `basic` / `shared` / `padded` 场景逐步对比真实 mixin 的静态
+    缓冲区与 attention 元数据，覆盖 prefill、decode 与滑窗提交。
+* **M3.5 KV offload 逐步对拍已完成（2026-12-12）**：对拍轨迹新增
+  `O{step}` 行，C++ `KvPrefetchPlanner` 与独立 Python oracle 在每步比较
+  writeback / prefetch / evict 段、页序、主机页槽复用与预算缺口；四组场景的
+  块状态、页表、单步元数据与 offload 计划全部一致。
+* **M3.6 驻留契约（2026-12-12）**：planner 改为按需驻留。被调度请求的页
+  （`demanded=true`）只做 writeback/prefetch，永不出现在 `evict_pages`；
+  未调度的空闲请求页在驻留页数超过预算时按页号升序驱逐，共享页由调度需求
+  优先固定。需求页数超出预算时通过 `shortfall_pages` 报出，驱逐无法修复，
+  调用方必须抢占或缩小 batch。该语义已由 C++ 单测、Python sidecar 测试与
+  四场景对拍覆盖。sidecar 同时按存活请求集合回收已结束请求的页状态与主机
+  页槽，避免长跑时 host slots 泄漏；同一物理页在相邻两步间被回收再分配时
+  的陈旧主机副本，仍需要逻辑页层的内容标识来消除。
+* **M3.7 sidecar 时序与生命周期（2026-12-12）**：hook 改为包装
+  `scheduler.schedule()`，在 model runner 执行前提交 prefetch；每层 K/V
+  张量展平后逐张量搬运；每次调度按 `running_reqs` / `waiting_reqs` 的页集合
+  回收已结束请求的主机页槽。可选集成测试在真实 scheduler 上安装 hook，
+  与独立 `OffloadOracle` 逐步对拍 sidecar 计划。
+* **M3.8 planner 长上下文开销（2026-12-12）**：`plan_views` 的页信息聚合从
+  `std::map` 改为按页号稠密数组 + 代际标记 + 排序 touched 列表。16 请求 ×
+  32K 上下文（4096 页/请求）稳态从约 9.8 ms/步降到约 1.1 ms/步，churn 场景
+  从约 12.6 ms/步降到约 1.4 ms/步（本机，仅控制面开销）。
+* **M3.9 sidecar 存活页扫描（2026-12-12）**：同规模下 Python 侧
+  `release_unseen` 的全量页枚举约 4.6 ms/步，曾是该路径的主要控制面开销。
+  M3.11 起真实 Diffulex 默认不再执行该扫描，`release_unseen` 仅作为无
+  `free` 钩子时的回退。补充共享页回归：两个请求共享同一页时，
+  一个请求结束不会释放该页的主机槽，直到最后一个引用它的请求结束。
+  真实 scheduler 的 `shared` sidecar 回路也已加入逐计划对拍。
+  planner 基准复测稳定在 1.13–1.21 ms/步，此前的高值是机器负载波动。
+* **M3.10 页释放失效（2026-12-13）**：sidecar 包装 Diffulex
+  `KVCacheManager.free(req)`，在请求释放后按 `ref_count == 0` 批量调用
+  `invalidate_pages`，每次请求只跨边界一次。实现用页号稠密标记一次过滤
+  writeback/prefetch/evict 三个 pending 向量，避免逐页扫描的平方级开销。
+  同时清除主机页槽、`host_valid` 与 in-flight 标志，避免后续 `complete()`
+  复活陈旧状态。
+  物理页号复用后不会把旧请求的主机副本预取到新页；共享页在最后一个引用
+  释放前不受影响。单页驱逐仍需逻辑页层，因此 `evict_pages` 继续保持规划态。
+* **M3.11 增量存活回收（2026-12-13）**：hook 安装 `free` 钩子后，
+  `schedule()` 不再枚举 `running_reqs` / `waiting_reqs` 的页表；完成、抢占、
+  取消等所有带页请求释放都经由 `kv_cache_manager.free`，由 M3.10 的批量失效
+  维护 host slots。只有 manager 没有 `free` 钩子时才回退到 `release_unseen`。
+  真实 scheduler 集成 trace 断言 `incremental_liveness=true`。
+* **本机验证（2026-12-13）**：`ctest` 2/2 通过；`basic/shared/padded/eos`
+  分别产生 20/18/15/10 条对拍轨迹；256 请求、16 并发下 C++ 调度吞吐约为
+  Python 参考实现的 10–30 倍，随机器负载波动（仅控制面开销）。M3.10/M3.11
+  回归覆盖驱逐后在途释放、页号复用、共享页最后一个引用释放与增量回收路径。
+* **下一步**：保持 sidecar 作为 M3 接入边界；`StepBatch` 缓冲区写入与 fake
+  runner 集成测试已完成，剩余工作是把主机层布局、真实 in-flight 事件接到
+  真实 model runner。`evict_pages` 仍未接到 Diffulex KV allocator：除了
+  attention 读取完整上下文（已由按需驻留解决），还缺一层稳定的逻辑页→物理页
+  映射。Diffulex 按请求整条释放 KV 并回收物理页号，单页被 `req.page_table`
+  引用时不能直接交还；页释放路径已通过 `free(req)` 批量失效旧主机副本，但单页
+  驱逐仍需要稳定的逻辑页身份。该层落地前，sidecar 的 evict 只更新 planner
+  驻留状态，不释放 GPU 页。传输规划已前移到 `scheduler.schedule()` 之后、
+  model runner 之前，
+  本轮驱逐的页可以在 compute 前完成 prefetch。直接替换
+  `DiffulexEngine.step()` 需要 C++ 持有请求状态，会与
+  Diffulex `DllmReq` 形成双状态机，留到 M4 真机数据证明收益后再做；M4 真机
+  实测按要求暂缓。
+
+## 6. M4 逻辑页层设计（未实现，真机前置）
+
+当前 `PageTable` 把逻辑页与物理 KV 槽合并为一个 `PageId`，这是 sidecar
+无法安全驱逐的根因。M4 接线前应拆成三层：
+
+* `LogicalPage`：块进入 `IN_CACHE` 后内容不可变，携带链式 xxh64、引用计数、
+  主机槽、`host_valid` 与传输状态；前缀缓存以 hash → logical 索引。
+* `PhysicalPage`：内核 KV 槽，只记录 `resident` 与所属逻辑页；可由 allocator
+  回收，并在 H2D 后重新分配。
+* `KvPageDirectory`：维护 `logical -> physical` 映射，按步 materialize 出请求
+  的 `page_table` 交给 model runner。
+
+不变量：
+
+1. 逻辑页内容不可变；物理页号可复用，主机副本只按逻辑页索引，禁止按物理页号
+   复用。
+2. 共享前缀页共用一个逻辑页并增加引用计数；只有引用计数归零且无 in-flight
+   传输时才能回收物理页。
+3. 被调度请求的每个逻辑页在构建 `StepMetadata` 前必须有 physical 映射；
+   否则由 scheduler 抢占，不能写出悬空 page table。
+4. `evict` 只解除 logical→physical 映射并保留 host 副本；`prefetch` 重新分配
+   物理页并 materialize。
+
+接入路线：
+
+* **A（推荐）**：C++ 控制面持有请求状态与 `KvPageDirectory`，替换
+  `KVCacheManager`。可直接实现单页回收与稳定逻辑页，但需要 C++ 接管
+  `DllmReq` 状态机，与当前 parity 基线分离。
+* **B**：保留 Diffulex `DllmReq`，sidecar 通过包装 `allocate/free` 或页内容
+  哈希镜像逻辑页。改动小，但物理页复用与单页释放仍受 Diffulex allocator
+  约束，只能做保守驱逐。M3.10/M3.11 已包装 `free(req)` 做批量释放失效并用它
+  替代每步存活页扫描，但尚未镜像逻辑页内容。
+
+M4 真机数据出来前不落地 A/B；当前 sidecar 的 evict 保持规划态。
+
+## 7. M4 真机实验协议（待执行）
+
+### 7.1 变体与假设
+
+* **B0**：原版 Diffulex，占满 KV 页后按现有 `preempt()` 整条请求释放并重算。
+* **B1**：当前 sidecar，保留 Diffulex 状态机，只启用 writeback/prefetch；
+  `evict` 仍不接 allocator。用于测控制面与预取本身的收益和开销。
+* **B2**：逻辑页层落地后，启用真实单页驱逐。
+* **B3**：C++ 控制面接管请求状态，替换 `DiffulexEngine.step()` 的调度路径。
+
+假设是：MultiBD 的块宽能把历史 KV 搬运摊薄。B1 不释放 GPU 页，因此不应
+期待它减少 preempt/重算；B1 用于验证 writeback/prefetch 路径、测量控制面
+与带宽开销。只有 B2 实现真实单页驱逐后，才应观察 preempt/重算下降；若 B2
+仍无法降低重算，再评估 B3 接管状态机是否值得。
+
+### 7.2 硬件与模型
+
+* RTX 3090 / 4090 24 GB，PCIe Gen4，Host pinned memory。
+* SDAR / MBD-SDAR，固定 dtype、block size、buffer size 与 sampler 配置。
+* 对照组使用同一模型权重、同一 prompt 集、同一随机种子与确定性采样。
+
+### 7.3 负载矩阵
+
+* 上下文：4K / 16K / 32K。
+* 并发：1 / 8 / 16 请求。
+* 生成：固定 128 或 256 token 上限。
+* 显存：分别把 KV 页预算压到默认容量的 80% / 60% / 40%。
+* 额外场景：共享前缀（验证前缀缓存页共享）、冷启动与 warm prefix。
+
+### 7.4 指标
+
+* 端到端：TTFT、输出 token/s、step latency p50/p95。
+* 调度：preempt 次数、重算 token 数、每步驻留页数与 `shortfall_pages`。
+* 搬运：H2D/D2H 字节数、copy stream 等待时间、prefetch 命中率。
+* 控制面：`schedule()`、planner、liveness、`complete()` 的每步耗时。
+* 资源：host slots 峰值与长跑后的回收情况、pinned memory 占用。
+* 正确性：输出 token 与 B0 逐步一致（确定性场景），页表与块状态无越界。
+
+### 7.5 采集与统计
+
+每步记录一行 JSONL：`step`、`phase`、`wall_us`、CUDA event 时间、
+writeback/prefetch/evict 段数与字节数、`demand_pages`、`shortfall_pages`、
+host slots、preempt 次数。预热 20 步，测量 100 步，重复 3 次取中位数与
+p95；所有 CUDA 计时使用 event，不用 CPU `time.perf_counter()` 代替。
+sidecar 的 `trace` 回调已提供 schedule/plan/copy 分段 wall time 与计划统计，
+可直接作为 JSONL 的 CPU 侧字段；`incremental_liveness` 标明本步是否走了
+增量回收路径，`release_us` 在回退扫描时才有实际开销。
+
+### 7.6 执行顺序与停止条件
+
+1. 先跑 B0 vs B1 的 4K 场景，确认输出一致且 sidecar 没有明显 step 回归。
+2. 只有 B1 在 4K 的 p50 step latency 回归可接受，才扩到 16K/32K。
+3. 若 B1 开销可接受但 preempt/重算仍频繁，且受限显存下收益明确，再做 B2
+   逻辑页层。
+4. B2 只有在单页驱逐确实降低 stall 或重算时，才考虑 B3 接管状态机。
+5. 任一阶段出现输出不一致、host slot 泄漏、页表悬空或无法解释的带宽回退，
+   停止扩展并先修正确性。
+
+构建、测试与对拍命令见仓库根目录 `README.md`。
