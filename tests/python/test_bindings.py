@@ -682,6 +682,62 @@ def test_offload_hook_plans_before_run() -> None:
     assert events == ["sync", "schedule", "submit", "wait", "run"]
 
 
+def test_offload_hook_plans_idle_pages() -> None:
+    active = SimpleNamespace(
+        req_id=1,
+        block_size=4,
+        cache_len=16,
+        page_table=[0, 1],
+        dllm_blocks=[SimpleNamespace(is_in_cache=True) for _ in range(4)],
+    )
+    idle = SimpleNamespace(
+        req_id=2,
+        block_size=4,
+        cache_len=16,
+        page_table=[2, 3],
+        dllm_blocks=[SimpleNamespace(is_in_cache=True) for _ in range(4)],
+    )
+
+    class FakeScheduler:
+        def __init__(self):
+            self.running_reqs = [active, idle]
+            self.waiting_reqs = []
+            self.next_reqs = [active]
+
+        def schedule(self):
+            return self.next_reqs, False
+
+    class FakeEngine:
+        def __init__(self):
+            self.scheduler = FakeScheduler()
+
+        def step(self):
+            return self.scheduler.schedule()
+
+    offload = dc.DiffulexKvOffload(
+        num_pages=8,
+        page_size=8,
+        host_slots=8,
+        bytes_per_token=128,
+    )
+    engine = FakeEngine()
+    hook = dc.DiffulexKvOffloadHook(
+        engine,
+        offload,
+        vram_budget_pages=2,
+        gpu_layers=[],
+        host_layers=[],
+    )
+    hook.install()
+
+    engine.step()
+    assert hook.last_plan.evict_pages.tolist() == [2, 3]
+
+    engine.scheduler.next_reqs = [idle]
+    engine.step()
+    assert hook.last_plan.prefetch_segments.shape == (2, 4)
+
+
 def test_offload_hook_sync_copies_without_stream() -> None:
     try:
         import torch
@@ -1039,6 +1095,7 @@ def main() -> int:
     test_offload_hook_install()
     test_offload_hook_transfers()
     test_offload_hook_plans_before_run()
+    test_offload_hook_plans_idle_pages()
     test_offload_hook_sync_copies_without_stream()
     test_offload_hook_releases_finished_pages()
     test_offload_hook_keeps_shared_pages_alive()

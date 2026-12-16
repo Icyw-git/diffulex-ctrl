@@ -139,16 +139,18 @@ class OffloadOracle:
         self.prefetch_in_flight = set()
         self.evict_pages = set()
 
-    def plan(self, reqs, vram_budget_pages):
-        views = [
-            OffloadView(
+    def plan(self, reqs, vram_budget_pages, idle=()):
+        def view(req, demanded):
+            return OffloadView(
                 int(req.block_size),
                 int(req.cache_len),
                 tuple(int(page) for page in req.page_table),
                 tuple(bool(block.is_in_cache) for block in req.dllm_blocks),
+                demanded,
             )
-            for req in reqs
-        ]
+
+        views = [view(req, True) for req in reqs]
+        views.extend(view(req, False) for req in idle)
         if not views:
             return [], [], [], 0, 0
 

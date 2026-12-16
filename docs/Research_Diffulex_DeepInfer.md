@@ -274,7 +274,10 @@ M4 真机数据出来前不落地 A/B；当前 sidecar 的 evict 保持规划态
 
 * **B0**：原版 Diffulex，占满 KV 页后按现有 `preempt()` 整条请求释放并重算。
 * **B1**：当前 sidecar，保留 Diffulex 状态机，只启用 writeback/prefetch；
-  `evict` 仍不接 allocator。用于测控制面与预取本身的收益和开销。
+  `evict` 仍不接 allocator。hook 会把本步未调度的 `running_reqs` 作为
+  idle 视图交给 planner，因此 prefill 与 decode 交替时会触发 idle 页
+  writeback/evict，并在下一次调度前 prefetch。用于测控制面与预取本身的
+  收益和开销。
 * **B2**：逻辑页层落地后，启用真实单页驱逐。
 * **B3**：C++ 控制面接管请求状态，替换 `DiffulexEngine.step()` 的调度路径。
 

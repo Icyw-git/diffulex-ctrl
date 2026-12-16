@@ -1,0 +1,39 @@
+# Single-GPU M4 matrix. Override model with --set? Edit this file or copy it.
+#
+# Fill in the local checkpoint path before running:
+#   model: /data/ckpts/JetLM/SDAR-1.7B-Chat-b32
+model: /data/ckpts/JetLM/SDAR-1.7B-Chat-b32
+seed: 20261213
+
+engine:
+  model_name: sdar
+  decoding_strategy: multi_bd
+  tensor_parallel_size: 1
+  data_parallel_size: 1
+  enforce_eager: true
+  gpu_memory_utilization: 0.85
+  max_num_reqs: 16
+  page_size: 32
+  block_size: 32
+  buffer_size: 1
+  enable_prefix_caching: false
+  num_pages: -1
+
+sampling:
+  temperature: 0.0
+  max_tokens: 128
+  max_nfe: 64
+  ignore_eos: true
+
+offload:
+  # -1 means max(64, num_pages * host_slots_ratio).
+  host_slots: -1
+  host_slots_ratio: 0.25
+  copy_stream: true
+
+matrix:
+  context_lens: [4096]
+  concurrencies: [1]
+  repeats: 1
+  warmup_runs: 1
+  shared_prefix: false

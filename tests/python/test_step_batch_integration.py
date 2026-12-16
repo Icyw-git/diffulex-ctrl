@@ -193,6 +193,15 @@ def run_sidecar(config, prompts) -> int:
     budget = 10
     expected_plans = []
 
+    def idle_reqs(batch):
+        scheduled_ids = {id(req) for req in batch}
+        return [
+            req
+            for attr in ("running_reqs", "waiting_reqs")
+            for req in getattr(scheduler, attr, ())
+            if id(req) not in scheduled_ids and req.page_table
+        ]
+
     class Engine:
         def __init__(self):
             self.scheduler = scheduler
@@ -200,7 +209,7 @@ def run_sidecar(config, prompts) -> int:
 
         def step(self):
             batch, is_prefill = self.scheduler.schedule()
-            expected_plans.append(oracle.plan(batch, budget))
+            expected_plans.append(oracle.plan(batch, budget, idle_reqs(batch)))
             oracle.complete()
             for req in batch:
                 req.step()
@@ -238,7 +247,6 @@ def run_sidecar(config, prompts) -> int:
         assert plan.evict_pages.tolist() == list(evict)
         assert plan.demand_pages == demand
         assert plan.shortfall_pages == shortfall
-        assert plan.evict_pages.tolist() == []
         step += 1
 
     assert scheduler.is_finished()

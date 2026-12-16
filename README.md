@@ -131,7 +131,10 @@ sync/schedule/release/plan/copy 分段耗时、计划字节数与 host slot 余�
 可直接写入 M4 的 JSONL。
 当前只完成 CPU 级规划/搬运测试；真实 CUDA 事件与模型 KV 布局需要在 M4
 真机验证。planner 现在固定被调度请求的全部页（attention 会读取完整
-`context_len`），只对未调度的空闲请求页生成驱逐计划；`evict_pages` 仍只
+`context_len`），只对未调度的空闲请求页生成驱逐计划；hook 在每次
+`schedule()` 后把本步未调度的 `running_reqs` 作为 idle 视图传给 planner，
+因此新请求 prefill 时，已有 decoding 请求的干净页会被写回并驱逐，下一步
+decode 前再 prefetch。`evict_pages` 仍只
 更新 planner 的驻留状态，没有把 GPU 页交还 Diffulex KV allocator。真正
 接线还差一层稳定的逻辑页到物理页映射：Diffulex 会回收并复用物理页号，
 sidecar 已在 Diffulex `KVCacheManager.free(req)` 时按引用计数批量调用
@@ -195,6 +198,41 @@ python bench\sidecar_liveness_bench.py
 同规模下回退路径的 `release_unseen` 枚举约 4.6 ms/步；真实 Diffulex 已走
 增量 `free` 钩子，默认不再执行该扫描。
 
+## M4 GPU 实验
+
+单卡、`tensor_parallel_size=1`。`bench/gpu_m4_experiment.py` 每个进程加载
+一次模型并跑一组上下文/并发矩阵，输出：
+
+* `steps.jsonl`：每个 engine step 一行，含 CUDA event 延时、驻留页、preempt、
+  sidecar 的 writeback/prefetch 段数与字节数。
+* `runs.jsonl`：每次 `generate()` 的汇总（p50/p95、TTFT、吞吐、preempt、
+  host slot 余量）。
+* `outputs.json`：每个请求的 token 序列与 sha256，用于 B0/B1 一致性对比。
+
+先修改 `bench/m4/sdar.yaml` 的 `model`，然后：
+
+```bash
+# 冒烟：1K 上下文、2 并发、16 步
+python bench/gpu_m4_experiment.py --config bench/m4/sdar.yaml \
+  --variant b0 --smoke --out runs/smoke-b0
+python bench/gpu_m4_experiment.py --config bench/m4/sdar.yaml \
+  --variant b1 --smoke --out runs/smoke-b1
+
+# 4K 主实验（B0 / 仅规划 / 真实搬运）
+python bench/gpu_m4_experiment.py --config bench/m4/sdar.yaml \
+  --variant b0 --out runs/b0-4k
+python bench/gpu_m4_experiment.py --config bench/m4/sdar.yaml \
+  --variant b1p --out runs/b1p-4k
+python bench/gpu_m4_experiment.py --config bench/m4/sdar.yaml \
+  --variant b1 --out runs/b1-4k
+
+python bench/gpu_m4_experiment.py --compare runs/b0-4k runs/b1-4k
+```
+
+`b1p` 只跑 planner、不做主机搬运，用来把 sidecar 的 CPU 开销和 DMA 开销分开。
+当前 B1 不释放 GPU 页，因此 preempt 次数应与 B0 接近；先用它验证输出一致、
+`incremental_liveness=true`、host slot 不泄漏，再扩到 16K/32K 和受限页预算。
+
 ## 目录
 
 | 路径 | 内容 |
@@ -211,6 +249,8 @@ python bench\sidecar_liveness_bench.py
 | `bench/scheduler_bench.cpp` | C++ 调度微基准 |
 | `bench/kv_plan_bench.cpp` | KV planner 长上下文微基准 |
 | `bench/sidecar_liveness_bench.py` | sidecar 回退存活页扫描微基准 |
+| `bench/gpu_m4_experiment.py` | B0/B1 GPU 逐步采集与输出一致性对比 |
+| `bench/m4/sdar.yaml` | M4 单卡实验配置模板 |
 | `bench/simulation_report.cpp` | PCIe/VRAM 扫描报告 |
 | `python/scheduler_bench.py` | C++ / Python 调度吞吐对比 |
 | `docs/Research_Diffulex_DeepInfer.md` | 立项调研与总体架构 |
@@ -223,6 +263,6 @@ python bench\sidecar_liveness_bench.py
    工作是把主机层布局、真实 in-flight 事件接到真实 model runner，并补一层
    逻辑页→物理页间接映射，解决 Diffulex 物理页号复用与单页回收。直接替换
    `DiffulexEngine.step()` 需要 C++ 持有请求状态，留到真机数据证明值得后再做。
-3. **M4 真机**：3090/4090 单卡实测（按要求暂缓）。在逻辑页层落地前，sidecar
-   的 evict 不接入真实 allocator。实验变体、负载矩阵、指标与停止条件见
-   `docs/Research_Diffulex_DeepInfer.md` §7。
+3. **M4 真机**：3090/4090 单卡实测，用 `bench/gpu_m4_experiment.py` 采集。
+   在逻辑页层落地前，sidecar 的 evict 不接入真实 allocator。实验变体、
+   负载矩阵、指标与停止条件见 `docs/Research_Diffulex_DeepInfer.md` §7。

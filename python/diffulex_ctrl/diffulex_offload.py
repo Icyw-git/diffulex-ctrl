@@ -151,7 +151,8 @@ class DiffulexKvOffloadHook:
         if not self._incremental_free:
             self.offload.release_unseen(self._live_page_ids())
         released = time.perf_counter() if trace is not None else 0.0
-        plan = self.offload.plan(reqs, self.vram_budget_pages)
+        idle = self._idle_reqs(reqs)
+        plan = self.offload.plan(reqs, self.vram_budget_pages, idle)
         self.last_plan = plan
         planned = time.perf_counter() if trace is not None else 0.0
         if self.copy_stream is None:
@@ -174,6 +175,7 @@ class DiffulexKvOffloadHook:
                 {
                     "step": self._step,
                     "scheduled": len(reqs),
+                    "idle_requests": len(idle),
                     "is_prefill": is_prefill,
                     "sync_us": (synced - started) * 1e6,
                     "schedule_us": (scheduled - synced) * 1e6,
@@ -202,6 +204,16 @@ class DiffulexKvOffloadHook:
             for req in getattr(self._scheduler, attr, ()):
                 pages.extend(getattr(req, "page_table", ()))
         return pages
+
+    def _idle_reqs(self, scheduled: Sequence[Any]) -> list[Any]:
+        """Requests that hold pages but are not executed in this step."""
+        scheduled_ids = {id(req) for req in scheduled}
+        idle = []
+        for attr in ("running_reqs", "waiting_reqs"):
+            for req in getattr(self._scheduler, attr, ()):
+                if id(req) not in scheduled_ids and req.page_table:
+                    idle.append(req)
+        return idle
 
     def install(self):
         self._scheduler.schedule = self.schedule
