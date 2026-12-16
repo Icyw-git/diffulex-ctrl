@@ -258,7 +258,7 @@ def run_sidecar(config, prompts) -> int:
     return step
 
 
-def run_real_diffulex_preempt_swap(watermark: float) -> int:
+def run_real_diffulex_preempt_swap(watermark: float, *, unified: bool = False) -> int:
     from diffulex.sampling_params import SamplingParams
 
     config = reference_config("basic")
@@ -282,8 +282,14 @@ def run_real_diffulex_preempt_swap(watermark: float) -> int:
     # Wrap manager.free before installing the hook so freed physical pages are scrambled,
     # proving swapped-in requests truly recover KV from host DRAM onto fresh physical pages.
     page_size = config.page_size
-    k_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
-    v_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
+    if unified:
+        kv_cache = torch.zeros((2, 2, config.num_pages, page_size, 2, 4), dtype=torch.int32)
+        k_cache = kv_cache[0, 0]
+        v_cache = kv_cache[1, 0]
+    else:
+        kv_cache = None
+        k_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
+        v_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
     orig_free = scheduler.kv_cache_manager.free
 
     def scramble_on_free(req):
@@ -291,8 +297,11 @@ def run_real_diffulex_preempt_swap(watermark: float) -> int:
         result = orig_free(req)
         for pid in pages:
             if scheduler.kv_cache_manager.pages[pid].ref_count == 0:
-                k_cache[pid].fill_(-777)
-                v_cache[pid].fill_(-777)
+                if kv_cache is not None:
+                    kv_cache[:, :, pid].fill_(-777)
+                else:
+                    k_cache[pid].fill_(-777)
+                    v_cache[pid].fill_(-777)
         return result
 
     scheduler.kv_cache_manager.free = scramble_on_free
@@ -308,9 +317,16 @@ def run_real_diffulex_preempt_swap(watermark: float) -> int:
     scheduler.preempt = count_preempt
 
     host_slots = 16
-    gpu_layers = [(k_cache, v_cache)]
-    host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
-    page_bytes = k_cache[0].numel() * k_cache.element_size() + v_cache[0].numel() * v_cache.element_size()
+    if kv_cache is not None:
+        unified_host_kv = dc.allocate_unified_host_kv(kv_cache, host_slots)
+        gpu_layers = []
+        host_layers = []
+        page_bytes = int(kv_cache[:, :, 0].numel() * kv_cache.element_size())
+    else:
+        unified_host_kv = None
+        gpu_layers = [(k_cache, v_cache)]
+        host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
+        page_bytes = k_cache[0].numel() * k_cache.element_size() + v_cache[0].numel() * v_cache.element_size()
     trace_records: list[dict[str, object]] = []
 
     class Engine:
@@ -328,6 +344,10 @@ def run_real_diffulex_preempt_swap(watermark: float) -> int:
         host_layers=host_layers,
         copy_stream=dc.KvCopyStream(),
         writeback_watermark=watermark,
+        unified_gpu_kv=kv_cache,
+        unified_host_kv=unified_host_kv,
+        staging_pages=2,
+        proactive_max_victims=1,
         trace=trace_records.append,
     )
     hook.install()
@@ -400,9 +420,13 @@ def main() -> int:
         print(f"step batch integration ok: {scenario} {steps} steps")
         sidecar_steps = run_sidecar(config, prompts)
         print(f"sidecar integration ok: {scenario} {sidecar_steps} steps")
-    for watermark in (0.0, 0.25):
-        steps = run_real_diffulex_preempt_swap(watermark)
-        print(f"real diffulex preempt swap ok: watermark={watermark} {steps} steps")
+    for unified in (False, True):
+        for watermark in (0.0, 0.25):
+            steps = run_real_diffulex_preempt_swap(watermark, unified=unified)
+            print(
+                f"real diffulex preempt swap ok: unified={unified} "
+                f"watermark={watermark} {steps} steps"
+            )
     return 0
 
 

@@ -60,6 +60,38 @@ def _copy_spans(
         )
 
 
+def _group_unified_segments(
+    segments: np.ndarray,
+    page_size: int,
+    chunk_pages: int,
+    *,
+    d2h: bool,
+) -> tuple[list[tuple[int, list[int]]], list[tuple[int, int, int, int]]]:
+    """Group full-page segments by contiguous host slot runs up to ``chunk_pages``."""
+    if segments.size == 0:
+        return [], []
+    if segments.shape[1] != 4:
+        raise ValueError("KV segments must have shape [N, 4]")
+
+    chunks: list[tuple[int, list[int]]] = []
+    partials: list[tuple[int, int, int, int]] = []
+    for src, begin, end, dst in segments.tolist():
+        gpu_page = src if d2h else dst
+        host_slot = dst if d2h else src
+        if begin == 0 and end == page_size:
+            if (
+                chunks
+                and chunks[-1][0] + len(chunks[-1][1]) == host_slot
+                and len(chunks[-1][1]) < chunk_pages
+            ):
+                chunks[-1][1].append(gpu_page)
+            else:
+                chunks.append((host_slot, [gpu_page]))
+        else:
+            partials.append((gpu_page, begin, end, host_slot))
+    return chunks, partials
+
+
 class KvCopyStream:
     """Runs writeback/prefetch and B2 swap transfers on a dedicated CUDA stream."""
 
@@ -242,6 +274,125 @@ class KvCopyStream:
         """Make the current compute stream wait for prefetched KV."""
         if self._stream is not None and self._has_prefetch:
             self._torch.cuda.current_stream().wait_event(self._prefetch_event)
+
+    def submit_unified_d2h(
+        self,
+        segments: np.ndarray,
+        gpu_kv,
+        host_kv,
+        staging,
+        *,
+        wait_compute_first: bool = True,
+        block_compute_after: bool = False,
+        on_complete: Callable[[], None] | None = None,
+    ) -> None:
+        """Gather scattered GPU pages into contiguous staging and DMA to host."""
+        if self._torch is None:
+            raise RuntimeError("KvCopyStream requires PyTorch")
+        if segments.size == 0:
+            if on_complete is not None:
+                on_complete()
+            return
+
+        page_size = int(gpu_kv.shape[3])
+        chunk_pages = max(1, int(staging.shape[0]))
+        chunks, partials = _group_unified_segments(segments, page_size, chunk_pages, d2h=True)
+        if not chunks and not partials:
+            if on_complete is not None:
+                on_complete()
+            return
+
+        if self._stream is None:
+            for host_start, gpu_ids in chunks:
+                k = len(gpu_ids)
+                idx = self._torch.tensor(gpu_ids, dtype=self._torch.int64, device=gpu_kv.device)
+                host_kv[host_start : host_start + k].copy_(
+                    gpu_kv.index_select(2, idx).movedim(2, 0)
+                )
+            for gpu_page, begin, end, host_slot in partials:
+                host_kv[host_slot, :, :, begin:end].copy_(gpu_kv[:, :, gpu_page, begin:end])
+            if on_complete is not None:
+                on_complete()
+            return
+
+        current = self._torch.cuda.current_stream()
+        if wait_compute_first:
+            self._compute_ready_event.record(current)
+            self._stream.wait_event(self._compute_ready_event)
+        with self._torch.cuda.stream(self._stream):
+            for host_start, gpu_ids in chunks:
+                k = len(gpu_ids)
+                idx = self._torch.tensor(gpu_ids, dtype=self._torch.int64, device=gpu_kv.device)
+                staging[:k].copy_(gpu_kv.index_select(2, idx).movedim(2, 0))
+                host_kv[host_start : host_start + k].copy_(staging[:k], non_blocking=True)
+            for gpu_page, begin, end, host_slot in partials:
+                part = staging[0, :, :, begin:end]
+                part.copy_(gpu_kv[:, :, gpu_page, begin:end])
+                host_kv[host_slot, :, :, begin:end].copy_(part, non_blocking=True)
+            self._writeback_event.record(self._stream)
+            if block_compute_after:
+                self._swap_out_event.record(self._stream)
+        if block_compute_after:
+            current.wait_event(self._swap_out_event)
+        if on_complete is not None:
+            self._pending_callbacks.append(on_complete)
+        self._has_submit = True
+
+    def submit_unified_h2d(
+        self,
+        segments: np.ndarray,
+        gpu_kv,
+        host_kv,
+        staging,
+        *,
+        block_compute_after: bool = True,
+        on_complete: Callable[[], None] | None = None,
+    ) -> None:
+        """DMA contiguous host KV chunks to staging and scatter into GPU pages."""
+        if self._torch is None:
+            raise RuntimeError("KvCopyStream requires PyTorch")
+        if segments.size == 0:
+            if on_complete is not None:
+                on_complete()
+            return
+
+        page_size = int(gpu_kv.shape[3])
+        chunk_pages = max(1, int(staging.shape[0]))
+        chunks, partials = _group_unified_segments(segments, page_size, chunk_pages, d2h=False)
+        if not chunks and not partials:
+            if on_complete is not None:
+                on_complete()
+            return
+
+        if self._stream is None:
+            for host_start, gpu_ids in chunks:
+                k = len(gpu_ids)
+                idx = self._torch.tensor(gpu_ids, dtype=self._torch.int64, device=gpu_kv.device)
+                gpu_kv.index_copy_(2, idx, host_kv[host_start : host_start + k].movedim(0, 2))
+            for gpu_page, begin, end, host_slot in partials:
+                gpu_kv[:, :, gpu_page, begin:end].copy_(host_kv[host_slot, :, :, begin:end])
+            if on_complete is not None:
+                on_complete()
+            return
+
+        with self._torch.cuda.stream(self._stream):
+            for host_start, gpu_ids in chunks:
+                k = len(gpu_ids)
+                staging[:k].copy_(host_kv[host_start : host_start + k], non_blocking=True)
+                idx = self._torch.tensor(gpu_ids, dtype=self._torch.int64, device=gpu_kv.device)
+                gpu_kv.index_copy_(2, idx, staging[:k].movedim(0, 2))
+            for gpu_page, begin, end, host_slot in partials:
+                part = staging[0, :, :, begin:end]
+                part.copy_(host_kv[host_slot, :, :, begin:end], non_blocking=True)
+                gpu_kv[:, :, gpu_page, begin:end].copy_(part)
+            self._prefetch_event.record(self._stream)
+            self._writeback_event.record(self._stream)
+        self._has_prefetch = True
+        if block_compute_after:
+            self._torch.cuda.current_stream().wait_event(self._prefetch_event)
+        if on_complete is not None:
+            self._pending_callbacks.append(on_complete)
+        self._has_submit = True
 
     def synchronize(self) -> None:
         if self._stream is not None and self._has_submit:

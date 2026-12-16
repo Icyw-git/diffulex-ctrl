@@ -365,7 +365,6 @@ def install_offload(
             64,
             int(engine.config.num_pages * config["offload"]["host_slots_ratio"]),
         )
-    host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
     copy_stream = dc.KvCopyStream() if config["offload"]["copy_stream"] else None
     if variant in ("b2", "b2p"):
         watermark = (
@@ -373,25 +372,42 @@ def install_offload(
             if variant == "b2p"
             else 0.0
         )
+        unified_gpu_kv = getattr(engine.model_runner, "kv_cache", None)
+        if unified_gpu_kv is not None:
+            unified_host_kv = dc.allocate_unified_host_kv(unified_gpu_kv, host_slots)
+            hook_gpu_layers: list[tuple[Any, Any]] = []
+            hook_host_layers: list[tuple[Any, Any]] = []
+            transfer_desc = "unified(staging=32)"
+        else:
+            unified_host_kv = None
+            hook_gpu_layers = gpu_layers
+            hook_host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
+            transfer_desc = f"layers({len(gpu_layers)})"
         hook = dc.DiffulexKvSwapHook(
             engine,
             host_slots=host_slots,
             page_size=page_size,
             page_bytes=page_bytes,
-            gpu_layers=gpu_layers,
-            host_layers=host_layers,
+            gpu_layers=hook_gpu_layers,
+            host_layers=hook_host_layers,
             copy_stream=copy_stream,
             writeback_watermark=watermark,
+            unified_gpu_kv=unified_gpu_kv,
+            unified_host_kv=unified_host_kv,
+            staging_pages=32,
+            proactive_max_victims=1,
             trace=recorder.trace,
         )
         hook.install()
         print(
-            f"swap variant={variant} watermark={watermark:.2f} "
+            f"swap variant={variant} watermark={watermark:.2f} transfer={transfer_desc} "
             f"host_slots={host_slots} host_bytes={host_slots * page_bytes / 2**30:.2f}GiB "
             f"page_bytes={page_bytes}",
             flush=True,
         )
         return host_slots, hook
+
+    host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
 
     offload = dc.DiffulexKvOffload(
         num_pages=int(engine.config.num_pages),
@@ -570,7 +586,15 @@ def compare_runs(left: Path, right: Path) -> int:
         if left_run["sha256"] == right_run["sha256"]:
             print(f"{key}: identical")
             continue
-        mismatches += 1
+        req_mismatch = False
+        prefix_only = True
+        if len(left_run["requests"]) != len(right_run["requests"]):
+            print(
+                f"{key}: request count mismatch "
+                f"{len(left_run['requests'])} vs {len(right_run['requests'])}"
+            )
+            mismatches += 1
+            continue
         for index, (left_req, right_req) in enumerate(
             zip(left_run["requests"], right_run["requests"])
         ):
@@ -578,6 +602,18 @@ def compare_runs(left: Path, right: Path) -> int:
             right_tokens = right_req["full_token_ids"]
             if left_tokens == right_tokens:
                 continue
+            left_gen = left_req.get("token_ids", left_tokens)
+            right_gen = right_req.get("token_ids", right_tokens)
+            min_gen = min(len(left_gen), len(right_gen))
+            if left_gen[:min_gen] == right_gen[:min_gen] and len(left_gen) != len(right_gen):
+                print(
+                    f"{key} req{index}: exact prefix match "
+                    f"({len(left_gen)} vs {len(right_gen)} generated tokens, "
+                    f"0 diffs; nfe={left_req.get('nfe')} vs {right_req.get('nfe')})"
+                )
+                continue
+            prefix_only = False
+            req_mismatch = True
             limit = min(len(left_tokens), len(right_tokens))
             first = next(
                 (
@@ -592,6 +628,10 @@ def compare_runs(left: Path, right: Path) -> int:
                 f"len {len(left_tokens)} vs {len(right_tokens)}"
             )
             break
+        if req_mismatch or not prefix_only:
+            mismatches += 1
+        else:
+            print(f"{key}: prefix-identical (saved re-prefill NFE)")
     return 1 if mismatches else 0
 
 

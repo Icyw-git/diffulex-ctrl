@@ -1325,7 +1325,7 @@ def test_swap_hook_b2_and_b2p_zero_recompute() -> None:
     hook2.install()
 
     engine2.scheduler.schedule()
-    assert traces2[-1]["proactive_wb_bytes"] == (6 + 4) * 16
+    assert traces2[-1]["proactive_wb_bytes"] == 6 * 16
     # Advance req_b by 1 more committed block (tokens 6..8) before preemption.
     gpu_kv[4, 2:4] = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2) + 500
     exp_b1 = gpu_kv[4].clone()
@@ -1343,14 +1343,14 @@ def test_swap_hook_b2_and_b2p_zero_recompute() -> None:
     assert torch.equal(gpu_kv[5], exp_b0)
     assert torch.equal(gpu_kv[3], exp_b1)
     # B2p keeps host slots for repeat-preempt reuse, so 2nd preempt copies 0 bytes.
-    assert hook2.num_free_host_slots == 1  # 2 for req_b + 1 proactive for req_a
+    assert hook2.num_free_host_slots == 2
     engine2.scheduler.trigger_preempt = True
     engine2.scheduler.schedule()
     assert traces2[-1]["swap_out_count"] == 1
     assert traces2[-1]["swap_out_bytes"] == 0
     assert traces2[-1]["swap_out_saved_bytes"] == 8 * 16
     assert engine2.scheduler.abort_request(req_b.req_id) is True
-    assert hook2.num_free_host_slots == 3
+    assert hook2.num_free_host_slots == 4
     engine2.scheduler.kv_cache_manager.free(req_a)
     assert hook2.num_free_host_slots == 4
 
@@ -1372,6 +1372,139 @@ def test_swap_hook_b2_and_b2p_zero_recompute() -> None:
     assert req_fb.status == ReqStatus.WAITING
     assert req_fb._resume_prefill_until == 6
     assert hook_small.num_free_host_slots == 1
+
+
+def test_unified_swap_hook_reversed_and_fragmented_pages() -> None:
+    try:
+        import torch
+    except ImportError:
+        return
+    from enum import Enum
+
+    class ReqStatus(Enum):
+        WAITING = 0
+        PENDING = 1
+        PREFILLING = 2
+        DECODING = 3
+        FINISHED = 4
+
+    class BlockStatus(Enum):
+        ACTIVE = 0
+        TO_CACHE = 1
+        IN_CACHE = 2
+        DUMMY = 3
+
+    class UnifiedManager:
+        def __init__(self, num_pages: int, gpu_kv):
+            self.pages = [SimpleNamespace(ref_count=0) for _ in range(num_pages)]
+            self.free_page_ids = list(range(num_pages))
+            self.gpu_kv = gpu_kv
+
+        def allocate(self, req, n_pages: int):
+            for _ in range(n_pages):
+                pid = self.free_page_ids.pop(0)
+                self.pages[pid].ref_count = 1
+                req.page_table.append(pid)
+
+        def free(self, req):
+            # Mirror Diffulex KVCacheManager.free(): push freed pages in reverse order.
+            for pid in reversed(req.page_table):
+                self.pages[pid].ref_count = 0
+                self.free_page_ids.append(pid)
+                self.gpu_kv[:, :, pid].fill_(-555)
+            req.page_table.clear()
+
+    class UnifiedScheduler:
+        def __init__(self, num_pages: int, gpu_kv):
+            self.kv_cache_manager = UnifiedManager(num_pages, gpu_kv)
+            self.running_reqs = []
+            self.waiting_reqs = []
+
+        def schedule(self):
+            if self.waiting_reqs:
+                req = self.waiting_reqs.pop(0)
+                self.kv_cache_manager.allocate(req, 5)
+                req.status = ReqStatus.PENDING
+                self.running_reqs.append(req)
+                return [req], True
+            return list(self.running_reqs), False
+
+        def preempt(self, req):
+            req._resume_prefill_until = req.contiguous_in_cache_prefix_len
+            for b in req.dllm_blocks:
+                if b.status == BlockStatus.IN_CACHE:
+                    b.status = BlockStatus.TO_CACHE
+            self.kv_cache_manager.free(req)
+            if req in self.running_reqs:
+                self.running_reqs.remove(req)
+            req.status = ReqStatus.WAITING
+            self.waiting_reqs.insert(0, req)
+
+    gpu_kv = torch.zeros((2, 4, 10, 4, 2, 2), dtype=torch.int32)
+    host_kv = dc.allocate_unified_host_kv(gpu_kv, host_slots=8)
+    sched = UnifiedScheduler(10, gpu_kv)
+    engine = SimpleNamespace(scheduler=sched, config=SimpleNamespace(num_pages=10))
+
+    # 9 blocks * 2 tokens = 18 tokens -> 4 full pages + 1 partial page (2 tokens).
+    blocks = [
+        SimpleNamespace(block_id=i, status=BlockStatus.IN_CACHE, is_in_cache=True)
+        for i in range(9)
+    ] + [SimpleNamespace(block_id=9, status=BlockStatus.ACTIVE, is_in_cache=False)]
+    req = SimpleNamespace(
+        req_id=42,
+        block_size=2,
+        cache_len=18,
+        contiguous_in_cache_prefix_len=18,
+        num_cached_tokens=0,
+        _resume_prefill_until=0,
+        page_table=[],
+        dllm_blocks=blocks,
+        dllm_block_buffer=SimpleNamespace(dllm_blocks=blocks[9:]),
+        status=ReqStatus.DECODING,
+        status_history=[ReqStatus.WAITING, ReqStatus.PENDING, ReqStatus.PREFILLING, ReqStatus.DECODING],
+    )
+    other = SimpleNamespace(req_id=43, page_table=[])
+    sched.kv_cache_manager.allocate(other, 3)  # pages 0, 1, 2
+    sched.kv_cache_manager.allocate(req, 5)    # pages 3, 4, 5, 6, 7
+    sched.running_reqs = [other, req]
+    for p in range(5):
+        pid = req.page_table[p]
+        valid = 2 if p == 4 else 4
+        gpu_kv[:, :, pid, :valid] = (
+            torch.arange(2 * 4 * valid * 2 * 2, dtype=torch.int32).reshape(2, 4, valid, 2, 2)
+            + (p + 1) * 1000
+        )
+    expected = [gpu_kv[:, :, pid, : (2 if p == 4 else 4)].clone() for p, pid in enumerate(req.page_table)]
+
+    hook = dc.DiffulexKvSwapHook(
+        engine,
+        host_slots=8,
+        page_size=4,
+        page_bytes=2 * 4 * 4 * 2 * 2 * 4,
+        gpu_layers=[],
+        host_layers=[],
+        copy_stream=dc.KvCopyStream(),
+        writeback_watermark=0.0,
+        unified_gpu_kv=gpu_kv,
+        unified_host_kv=host_kv,
+        staging_pages=2,  # force multi-chunk staging (5 pages -> chunks 2+2 + 1 partial)
+    )
+    hook.install()
+
+    sched.preempt(req)
+    assert hook.num_free_host_slots == 3
+    # Allocate 2 pages ([8, 9]) to `filler`, leaving descending/scattered free pages [7, 6, 5, 4, 3].
+    filler = SimpleNamespace(req_id=44, page_table=[])
+    sched.kv_cache_manager.allocate(filler, 2)
+    admitted, is_prefill = sched.schedule()
+    assert admitted == [req] and is_prefill is False
+    # Reversed + non-monotonic physical page IDs: [7, 6, 5, 4, 3]
+    assert req.page_table == [7, 6, 5, 4, 3]
+    hook.copy_stream.synchronize()
+    for p, pid in enumerate(req.page_table):
+        valid = 2 if p == 4 else 4
+        assert torch.equal(gpu_kv[:, :, pid, :valid], expected[p])
+    assert hook.num_free_host_slots == 8
 
 
 def main() -> int:
@@ -1398,6 +1531,7 @@ def main() -> int:
     test_offload_hook_traces_steps()
     test_request_view_fast_path_matches_full_scan()
     test_swap_hook_b2_and_b2p_zero_recompute()
+    test_unified_swap_hook_reversed_and_fragmented_pages()
     print("python bindings ok")
     return 0
 

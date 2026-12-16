@@ -125,6 +125,15 @@ def allocate_host_layers(
     return [(empty_like(k), empty_like(v)) for k, v in gpu_layers]
 
 
+def allocate_unified_host_kv(gpu_kv: Any, host_slots: int) -> Any:
+    """Allocate contiguous pinned host storage matching a [2, L, P, ...] unified KV tensor."""
+    import torch
+
+    pin_memory = torch.cuda.is_available()
+    shape = (host_slots, gpu_kv.shape[0], gpu_kv.shape[1], *gpu_kv.shape[3:])
+    return torch.empty(shape, dtype=gpu_kv.dtype, pin_memory=pin_memory)
+
+
 class DiffulexKvOffloadHook:
     """Plans transfers between ``scheduler.schedule`` and model execution.
 
@@ -291,10 +300,16 @@ class DiffulexKvSwapHook:
         host_layers: Sequence[tuple[Any, Any]],
         copy_stream: Any | None = None,
         writeback_watermark: float = 0.0,
+        unified_gpu_kv: Any | None = None,
+        unified_host_kv: Any | None = None,
+        staging_pages: int = 32,
+        proactive_max_victims: int = 1,
         trace: Callable[[dict[str, object]], None] | None = None,
     ):
         if len(gpu_layers) != len(host_layers):
             raise ValueError("gpu_layers and host_layers must have the same length")
+        if (unified_gpu_kv is None) != (unified_host_kv is None):
+            raise ValueError("unified_gpu_kv and unified_host_kv must both be set or both None")
         if host_slots < 0:
             raise ValueError("host_slots must be non-negative")
         if page_size <= 0:
@@ -314,11 +329,25 @@ class DiffulexKvSwapHook:
             for gpu_pair, host_pair in zip(self.gpu_layers, self.host_layers)
             for gpu_tensor, host_tensor in zip(gpu_pair, host_pair)
         ]
+        self._unified_gpu_kv = unified_gpu_kv
+        self._unified_host_kv = unified_host_kv
+        self._staging = None
+        if unified_gpu_kv is not None:
+            import torch
+
+            cap = min(max(1, int(staging_pages)), max(1, self.host_slots))
+            staging_shape = (cap, unified_gpu_kv.shape[0], unified_gpu_kv.shape[1], *unified_gpu_kv.shape[3:])
+            self._staging = torch.empty(
+                staging_shape,
+                dtype=unified_gpu_kv.dtype,
+                device=unified_gpu_kv.device,
+            )
         self.writeback_watermark = float(writeback_watermark)
+        self.proactive_max_victims = max(1, int(proactive_max_victims))
         self.trace = trace
         self._step = 0
         self._incremental_free = False
-        if copy_stream is None and self.gpu_layers:
+        if copy_stream is None and (self.gpu_layers or self._unified_gpu_kv is not None):
             from .runtime import KvCopyStream
 
             copy_stream = KvCopyStream()
@@ -337,20 +366,19 @@ class DiffulexKvSwapHook:
     def num_free_host_slots(self) -> int:
         return len(self._free_host_slots)
 
-    def _release_req_slots(self, req_id: int) -> None:
-        pages = self._req_host_pages.pop(req_id, None)
+    def _return_slots(self, pages: dict[int, tuple[int, int]] | None) -> None:
         if pages:
-            for slot, _ in pages.values():
+            for slot, _ in sorted(pages.values(), key=lambda item: item[0]):
                 self._free_host_slots.append(slot)
+
+    def _release_req_slots(self, req_id: int) -> None:
+        self._return_slots(self._req_host_pages.pop(req_id, None))
         self._swapped.pop(req_id, None)
 
     def _release_req_slots_if_not_swapped(self, req_id: int) -> None:
         if req_id in self._swapped or req_id in self._swapping_req_ids:
             return
-        pages = self._req_host_pages.pop(req_id, None)
-        if pages:
-            for slot, _ in pages.values():
-                self._free_host_slots.append(slot)
+        self._return_slots(self._req_host_pages.pop(req_id, None))
 
     def _reclaim_proactive_slots(self, needed: int, *, exclude_req_id: int) -> None:
         if len(self._free_host_slots) >= needed:
@@ -358,11 +386,60 @@ class DiffulexKvSwapHook:
         for rid in list(self._req_host_pages):
             if rid == exclude_req_id or rid in self._swapped or rid in self._swapping_req_ids:
                 continue
-            pages = self._req_host_pages.pop(rid)
-            for slot, _ in pages.values():
-                self._free_host_slots.append(slot)
+            self._return_slots(self._req_host_pages.pop(rid))
             if len(self._free_host_slots) >= needed:
                 break
+
+    def _submit_d2h(
+        self,
+        segments: np.ndarray,
+        *,
+        wait_compute_first: bool,
+        block_compute_after: bool,
+        on_complete: Callable[[], None] | None = None,
+    ) -> None:
+        if self._unified_gpu_kv is not None:
+            self.copy_stream.submit_unified_d2h(
+                segments,
+                self._unified_gpu_kv,
+                self._unified_host_kv,
+                self._staging,
+                wait_compute_first=wait_compute_first,
+                block_compute_after=block_compute_after,
+                on_complete=on_complete,
+            )
+            return
+        self.copy_stream.submit_d2h(
+            segments,
+            self._layer_pairs,
+            wait_compute_first=wait_compute_first,
+            block_compute_after=block_compute_after,
+            on_complete=on_complete,
+        )
+
+    def _submit_h2d(
+        self,
+        segments: np.ndarray,
+        *,
+        block_compute_after: bool,
+        on_complete: Callable[[], None] | None = None,
+    ) -> None:
+        if self._unified_gpu_kv is not None:
+            self.copy_stream.submit_unified_h2d(
+                segments,
+                self._unified_gpu_kv,
+                self._unified_host_kv,
+                self._staging,
+                block_compute_after=block_compute_after,
+                on_complete=on_complete,
+            )
+            return
+        self.copy_stream.submit_h2d(
+            segments,
+            self._layer_pairs,
+            block_compute_after=block_compute_after,
+            on_complete=on_complete,
+        )
 
     def _in_cache_prefix_len(self, req: Any) -> int:
         fast_blocks = _fast_contiguous_in_cache_blocks(req)
@@ -415,9 +492,8 @@ class DiffulexKvSwapHook:
                 saved_bytes += valid * self.bytes_per_token
 
         if d2h_rows:
-            self.copy_stream.submit_d2h(
+            self._submit_d2h(
                 self._segments_array(d2h_rows),
-                self._layer_pairs,
                 wait_compute_first=True,
                 block_compute_after=True,
             )
@@ -462,7 +538,7 @@ class DiffulexKvSwapHook:
         wb_rows: list[tuple[int, int, int, int]] = []
         wb_bytes = 0
         for idx_from_tail, victim in enumerate(reversed(running)):
-            if idx_from_tail >= 2:
+            if idx_from_tail >= self.proactive_max_victims:
                 break
             in_cache_len = self._in_cache_prefix_len(victim)
             if in_cache_len <= 0:
@@ -490,9 +566,8 @@ class DiffulexKvSwapHook:
                     existing[page_idx] = (slot, valid)
 
         if wb_rows:
-            self.copy_stream.submit_d2h(
+            self._submit_d2h(
                 self._segments_array(wb_rows),
-                self._layer_pairs,
                 wait_compute_first=True,
                 block_compute_after=False,
             )
@@ -548,9 +623,8 @@ class DiffulexKvSwapHook:
                     for rid in ids:
                         self._release_req_slots_if_not_swapped(rid)
 
-                self.copy_stream.submit_h2d(
+                self._submit_h2d(
                     self._segments_array(h2d_rows),
-                    self._layer_pairs,
                     block_compute_after=True,
                     on_complete=release_after_h2d,
                 )

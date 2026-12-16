@@ -20,6 +20,7 @@ from .diffulex_offload import (  # noqa: F401
     DiffulexKvOffloadHook,
     DiffulexKvSwapHook,
     allocate_host_layers,
+    allocate_unified_host_kv,
     canonical_kv_layers,
     request_view,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "StepBatch",
     "StepOutput",
     "allocate_host_layers",
+    "allocate_unified_host_kv",
     "canonical_kv_layers",
     "request_view",
     "sample_output_to_step_output",
