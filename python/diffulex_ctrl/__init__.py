@@ -18,6 +18,7 @@ from .diffulex_bridge import ControlPlane, sample_output_to_step_output  # noqa:
 from .diffulex_offload import (  # noqa: F401
     DiffulexKvOffload,
     DiffulexKvOffloadHook,
+    DiffulexKvSwapHook,
     allocate_host_layers,
     canonical_kv_layers,
     request_view,
@@ -33,6 +34,7 @@ __all__ = [
     "ControlPlane",
     "DiffulexKvOffload",
     "DiffulexKvOffloadHook",
+    "DiffulexKvSwapHook",
     "EngineConfig",
     "KvPlanConfig",
     "KvCopyStream",

@@ -258,6 +258,139 @@ def run_sidecar(config, prompts) -> int:
     return step
 
 
+def run_real_diffulex_preempt_swap(watermark: float) -> int:
+    from diffulex.sampling_params import SamplingParams
+
+    config = reference_config("basic")
+    config.kv_cache_layout = "unified"
+    config.enable_prefix_caching = False
+    config.page_size = 4
+    config.block_size = 4
+    config.buffer_size = 2
+    config.num_pages = 13
+    prompts = [list(tokens) for tokens in SCENARIOS["basic"]]
+    params = SamplingParams(max_tokens=24)
+
+    scheduler = scheduler_module.MultiBDScheduler(config)
+    reqs = []
+    for prompt in prompts:
+        req = request_module.MultiBDReq(prompt, params)
+        req.page_size = config.page_size
+        scheduler.add(req)
+        reqs.append(req)
+
+    # Wrap manager.free before installing the hook so freed physical pages are scrambled,
+    # proving swapped-in requests truly recover KV from host DRAM onto fresh physical pages.
+    page_size = config.page_size
+    k_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
+    v_cache = torch.zeros((config.num_pages, page_size, 2, 4), dtype=torch.int32)
+    orig_free = scheduler.kv_cache_manager.free
+
+    def scramble_on_free(req):
+        pages = list(req.page_table)
+        result = orig_free(req)
+        for pid in pages:
+            if scheduler.kv_cache_manager.pages[pid].ref_count == 0:
+                k_cache[pid].fill_(-777)
+                v_cache[pid].fill_(-777)
+        return result
+
+    scheduler.kv_cache_manager.free = scramble_on_free
+
+    preempt_calls = 0
+    orig_preempt = scheduler.preempt
+
+    def count_preempt(req):
+        nonlocal preempt_calls
+        preempt_calls += 1
+        return orig_preempt(req)
+
+    scheduler.preempt = count_preempt
+
+    host_slots = 16
+    gpu_layers = [(k_cache, v_cache)]
+    host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
+    page_bytes = k_cache[0].numel() * k_cache.element_size() + v_cache[0].numel() * v_cache.element_size()
+    trace_records: list[dict[str, object]] = []
+
+    class Engine:
+        def __init__(self):
+            self.scheduler = scheduler
+            self.config = config
+
+    engine = Engine()
+    hook = dc.DiffulexKvSwapHook(
+        engine,
+        host_slots=host_slots,
+        page_size=page_size,
+        page_bytes=page_bytes,
+        gpu_layers=gpu_layers,
+        host_layers=host_layers,
+        copy_stream=dc.KvCopyStream(),
+        writeback_watermark=watermark,
+        trace=trace_records.append,
+    )
+    hook.install()
+
+    runner = Runner(config)
+    committed_len = {req.req_id: 0 for req in reqs}
+    step = 0
+    saw_swap_in = False
+    while not scheduler.is_finished() and step < 100:
+        batch, is_prefill = scheduler.schedule()
+        rec = trace_records[-1]
+        swapped_in_this_step = rec["swap_in_count"] > 0
+        if swapped_in_this_step:
+            saw_swap_in = True
+            assert is_prefill is False
+            hook.copy_stream.synchronize()
+            for req in batch:
+                assert req.is_decoding
+                assert req._resume_prefill_until == 0
+                assert req.contiguous_in_cache_prefix_len == committed_len[req.req_id]
+                for pos in range(committed_len[req.req_id]):
+                    pid = req.page_table[pos // page_size]
+                    off = pos % page_size
+                    expected_k = (req.req_id + 1) * 10000 + pos
+                    expected_v = (req.req_id + 1) * 20000 + pos
+                    assert torch.all(k_cache[pid, off] == expected_k)
+                    assert torch.all(v_cache[pid, off] == expected_v)
+
+        for req in batch:
+            req.step()
+            req.mark_execution_prepared()
+            if swapped_in_this_step:
+                # Zero recompute: swapped-in requests must stay in DECODING, never PREFILLING.
+                assert req.is_decoding
+
+        runner.prepare_chunked_prefill_multi_block(batch)
+        if swapped_in_this_step:
+            assert not any(runner.set_calls[-1]["is_prefill"])
+
+        scheduler.postprocess(batch, make_output(batch, step))
+        for req in batch:
+            new_len = req.contiguous_in_cache_prefix_len
+            old_len = committed_len[req.req_id]
+            if new_len > old_len and req.page_table:
+                for pos in range(old_len, new_len):
+                    pid = req.page_table[pos // page_size]
+                    off = pos % page_size
+                    k_cache[pid, off].fill_((req.req_id + 1) * 10000 + pos)
+                    v_cache[pid, off].fill_((req.req_id + 1) * 20000 + pos)
+                committed_len[req.req_id] = new_len
+        step += 1
+
+    assert scheduler.is_finished()
+    assert preempt_calls >= 1
+    assert saw_swap_in
+    assert sum(r["swap_out_count"] for r in trace_records) == preempt_calls
+    if watermark > 0.0:
+        assert sum(r["proactive_wb_bytes"] for r in trace_records) > 0
+        assert sum(r["swap_out_saved_bytes"] for r in trace_records) > 0
+    assert hook.num_free_host_slots == host_slots
+    return step
+
+
 def main() -> int:
     for scenario in ("basic", "shared", "padded"):
         config = reference_config(scenario)
@@ -267,6 +400,9 @@ def main() -> int:
         print(f"step batch integration ok: {scenario} {steps} steps")
         sidecar_steps = run_sidecar(config, prompts)
         print(f"sidecar integration ok: {scenario} {sidecar_steps} steps")
+    for watermark in (0.0, 0.25):
+        steps = run_real_diffulex_preempt_swap(watermark)
+        print(f"real diffulex preempt swap ok: watermark={watermark} {steps} steps")
     return 0
 
 

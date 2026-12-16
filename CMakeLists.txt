@@ -18,6 +18,7 @@ add_library(diffulex_ctrl
   src/step_metadata.cpp
 )
 target_include_directories(diffulex_ctrl PUBLIC include)
+set_target_properties(diffulex_ctrl PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(MSVC)
   target_compile_options(diffulex_ctrl PRIVATE /W4 /WX)

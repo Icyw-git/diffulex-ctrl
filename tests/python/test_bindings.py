@@ -241,11 +241,13 @@ def test_runtime_coalescing_and_cpu_copy() -> None:
     completed = []
     stream = KvCopyStream()
     stream.submit(WritebackPlan(), gpu_kv, host_kv, lambda: completed.append(True))
+    stream.synchronize()
     assert completed == [True]
     assert torch.equal(host_kv[:2], gpu_kv[:2])
 
     gpu_kv.zero_()
     stream.submit(PrefetchPlan(), gpu_kv, host_kv)
+    stream.synchronize()
     assert torch.equal(gpu_kv[2], host_kv[0])
 
 
@@ -500,6 +502,7 @@ def test_submit_layers_and_kv_views() -> None:
         Plan(),
         [(first, host_first), (second, host_second)],
     )
+    stream.synchronize()
     assert torch.equal(host_first, first)
     assert torch.equal(host_second, second)
 
@@ -1080,6 +1083,297 @@ def test_offload_hook_traces_steps() -> None:
     assert record["plan_us"] >= 0.0
 
 
+def test_request_view_fast_path_matches_full_scan() -> None:
+    blocks = [
+        SimpleNamespace(block_id=0, is_in_cache=True),
+        SimpleNamespace(block_id=1, is_in_cache=True),
+        SimpleNamespace(block_id=2, is_in_cache=False),
+        SimpleNamespace(block_id=3, is_in_cache=False),
+    ]
+    req = SimpleNamespace(
+        block_size=4,
+        cache_len=8,
+        page_table=[0, 1],
+        dllm_blocks=blocks,
+        dllm_block_buffer=SimpleNamespace(dllm_blocks=blocks[2:]),
+        _resume_prefill_until=0,
+    )
+    view = dc.request_view(req)
+    assert list(view.block_in_cache) == [1, 1, 0, 0]
+
+    # When resuming prefill rebuild, fall back to full block scan.
+    blocks[1].is_in_cache = False
+    req._resume_prefill_until = 8
+    fallback_view = dc.request_view(req)
+    assert list(fallback_view.block_in_cache) == [1, 0, 0, 0]
+
+
+def test_swap_hook_b2_and_b2p_zero_recompute() -> None:
+    try:
+        import torch
+    except ImportError:
+        return
+    from enum import Enum
+
+    class ReqStatus(Enum):
+        WAITING = 0
+        PENDING = 1
+        PREFILLING = 2
+        DECODING = 3
+        FINISHED = 4
+        ABORTED = 5
+
+    class BlockStatus(Enum):
+        ACTIVE = 0
+        TO_CACHE = 1
+        IN_CACHE = 2
+        DUMMY = 3
+
+    class FakeBlock:
+        def __init__(self, block_id: int, status: BlockStatus):
+            self.block_id = block_id
+            self.status = status
+
+        @property
+        def is_in_cache(self) -> bool:
+            return self.status == BlockStatus.IN_CACHE
+
+    class FakeReq:
+        def __init__(self, req_id: int, statuses: list[BlockStatus], in_cache_len: int):
+            self.req_id = req_id
+            self.block_size = 2
+            self.cache_len = in_cache_len
+            self.contiguous_in_cache_prefix_len = in_cache_len
+            self.num_cached_tokens = 0
+            self._resume_prefill_until = 0
+            self.page_table: list[int] = []
+            self.dllm_blocks = [FakeBlock(i, st) for i, st in enumerate(statuses)]
+            first_tail = sum(1 for st in statuses if st == BlockStatus.IN_CACHE)
+            self.dllm_block_buffer = SimpleNamespace(dllm_blocks=self.dllm_blocks[first_tail:])
+            self.status = ReqStatus.DECODING
+            self.status_history = [ReqStatus.WAITING, ReqStatus.PENDING, ReqStatus.PREFILLING, ReqStatus.DECODING]
+
+        def preempt(self):
+            self._resume_prefill_until = self.contiguous_in_cache_prefix_len
+            for block in self.dllm_blocks:
+                if block.is_in_cache:
+                    block.status = BlockStatus.TO_CACHE
+            self.status = ReqStatus.WAITING
+
+    class FakeManager:
+        def __init__(self, num_pages: int, gpu_kv):
+            self.pages = [SimpleNamespace(ref_count=0) for _ in range(num_pages)]
+            self.free_page_ids = list(range(num_pages))
+            self.gpu_kv = gpu_kv
+
+        def allocate(self, req: FakeReq, n_pages: int):
+            for _ in range(n_pages):
+                pid = self.free_page_ids.pop(0)
+                self.pages[pid].ref_count = 1
+                req.page_table.append(pid)
+
+        def free(self, req: FakeReq):
+            for pid in req.page_table:
+                self.pages[pid].ref_count = 0
+                self.free_page_ids.append(pid)
+                self.gpu_kv[pid].fill_(-999)
+            req.page_table.clear()
+
+    class FakeScheduler:
+        def __init__(self, num_pages: int, gpu_kv):
+            self.kv_cache_manager = FakeManager(num_pages, gpu_kv)
+            self.running_reqs: list[FakeReq] = []
+            self.waiting_reqs: list[FakeReq] = []
+            self.admit_pages = 2
+
+        def schedule(self):
+            if self.waiting_reqs:
+                req = self.waiting_reqs.pop(0)
+                self.kv_cache_manager.allocate(req, self.admit_pages)
+                req.status = ReqStatus.PENDING
+                self.running_reqs.append(req)
+                return [req], True
+            return list(self.running_reqs), False
+
+        def preempt(self, req: FakeReq):
+            req.preempt()
+            self.kv_cache_manager.free(req)
+            if req in self.running_reqs:
+                self.running_reqs.remove(req)
+            self.waiting_reqs.insert(0, req)
+
+        def abort_request(self, req_id: int) -> bool:
+            for pool in (self.waiting_reqs, self.running_reqs):
+                for req in list(pool):
+                    if req.req_id == req_id:
+                        pool.remove(req)
+                        req.status = ReqStatus.ABORTED
+                        if req.page_table:
+                            self.kv_cache_manager.free(req)
+                        return True
+            return False
+
+    class FakeEngine:
+        def __init__(self, num_pages: int, gpu_kv):
+            self.scheduler = FakeScheduler(num_pages, gpu_kv)
+            self.config = SimpleNamespace(num_pages=num_pages)
+
+    # 1) Case B2 (writeback_watermark=0.0): partial page swap-out/in with page relocation
+    gpu_kv = torch.zeros((6, 4, 2, 2), dtype=torch.int32)
+    host_kv = torch.full((4, 4, 2, 2), -1, dtype=torch.int32)
+    engine = FakeEngine(6, gpu_kv)
+    req0 = FakeReq(10, [BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.ACTIVE], 4)
+    req1 = FakeReq(11, [BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.ACTIVE, BlockStatus.DUMMY], 6)
+    engine.scheduler.kv_cache_manager.allocate(req0, 2)  # pages 0, 1
+    engine.scheduler.kv_cache_manager.allocate(req1, 2)  # pages 2, 3
+    engine.scheduler.running_reqs = [req0, req1]
+    gpu_kv[2] = torch.arange(16, dtype=torch.int32).reshape(4, 2, 2) + 100
+    gpu_kv[3, :2] = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2) + 200
+    expected_p0 = gpu_kv[2].clone()
+    expected_p1 = gpu_kv[3, :2].clone()
+
+    traces: list[dict[str, object]] = []
+    hook = dc.DiffulexKvSwapHook(
+        engine,
+        host_slots=4,
+        page_size=4,
+        page_bytes=64,
+        gpu_layers=[(gpu_kv, gpu_kv)],
+        host_layers=[(host_kv, host_kv)],
+        copy_stream=dc.KvCopyStream(),
+        writeback_watermark=0.0,
+        trace=traces.append,
+    )
+    hook.install()
+
+    engine.scheduler.schedule()
+    assert traces[-1]["proactive_wb_bytes"] == 0
+    assert hook.num_free_host_slots == 4
+
+    engine.scheduler.preempt(req1)
+    assert req1.status == ReqStatus.WAITING
+    assert hook.num_free_host_slots == 2
+    # Consume [4, 5] and [2, 3], then release [4, 5] so req1 relocates to [4, 5].
+    dummy1 = FakeReq(98, [BlockStatus.ACTIVE], 0)
+    dummy2 = FakeReq(99, [BlockStatus.ACTIVE], 0)
+    engine.scheduler.kv_cache_manager.allocate(dummy1, 2)
+    engine.scheduler.kv_cache_manager.allocate(dummy2, 2)
+    assert dummy1.page_table == [4, 5]
+    assert dummy2.page_table == [2, 3]
+    engine.scheduler.kv_cache_manager.free(dummy1)
+
+    admitted, is_prefill = engine.scheduler.schedule()
+    assert admitted == [req1]
+    assert is_prefill is False
+    assert req1.page_table == [4, 5]
+    assert req1.status == ReqStatus.DECODING
+    assert req1._resume_prefill_until == 0
+    assert req1.num_cached_tokens == 6
+    assert [b.status for b in req1.dllm_blocks[:3]] == [BlockStatus.IN_CACHE] * 3
+    hook.copy_stream.synchronize()
+    assert torch.equal(gpu_kv[4], expected_p0)
+    assert torch.equal(gpu_kv[5, :2], expected_p1)
+    assert hook.num_free_host_slots == 4
+
+    engine.scheduler.kv_cache_manager.free(req1)
+    assert hook.num_free_host_slots == 4
+
+    # 2) Case B2p (writeback_watermark=0.5): proactive tail writeback saves D2H bytes on preempt
+    gpu_kv.zero_()
+    host_kv.fill_(-1)
+    class FakeScheduler2(FakeScheduler):
+        def __init__(self, num_pages: int, gpu_kv):
+            super().__init__(num_pages, gpu_kv)
+            self.trigger_preempt = False
+
+        def schedule(self):
+            if self.trigger_preempt:
+                self.trigger_preempt = False
+                self.preempt(self.running_reqs[-1])
+                req = self.waiting_reqs.pop(0)
+                self.kv_cache_manager.allocate(req, self.admit_pages)
+                req.status = ReqStatus.PENDING
+                self.running_reqs.append(req)
+                return [req], True
+            return super().schedule()
+
+    engine2 = SimpleNamespace(
+        scheduler=FakeScheduler2(6, gpu_kv),
+        config=SimpleNamespace(num_pages=6),
+    )
+    req_a = FakeReq(20, [BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.ACTIVE], 4)
+    req_b = FakeReq(21, [BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.ACTIVE, BlockStatus.DUMMY], 6)
+    engine2.scheduler.kv_cache_manager.allocate(req_a, 3)  # pages 0, 1, 2
+    engine2.scheduler.kv_cache_manager.allocate(req_b, 2)  # pages 3, 4 (1/6 free <= 0.5)
+    engine2.scheduler.running_reqs = [req_a, req_b]
+    gpu_kv[3] = torch.arange(16, dtype=torch.int32).reshape(4, 2, 2) + 300
+    gpu_kv[4, :2] = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2) + 400
+    exp_b0 = gpu_kv[3].clone()
+
+    traces2: list[dict[str, object]] = []
+    hook2 = dc.DiffulexKvSwapHook(
+        engine2,
+        host_slots=4,
+        page_size=4,
+        page_bytes=64,
+        gpu_layers=[(gpu_kv, gpu_kv)],
+        host_layers=[(host_kv, host_kv)],
+        copy_stream=dc.KvCopyStream(),
+        writeback_watermark=0.5,
+        trace=traces2.append,
+    )
+    hook2.install()
+
+    engine2.scheduler.schedule()
+    assert traces2[-1]["proactive_wb_bytes"] == (6 + 4) * 16
+    # Advance req_b by 1 more committed block (tokens 6..8) before preemption.
+    gpu_kv[4, 2:4] = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2) + 500
+    exp_b1 = gpu_kv[4].clone()
+    req_b.dllm_blocks[3].status = BlockStatus.IN_CACHE
+    req_b.dllm_block_buffer = SimpleNamespace(dllm_blocks=req_b.dllm_blocks[4:])
+    req_b.contiguous_in_cache_prefix_len = 8
+
+    engine2.scheduler.trigger_preempt = True
+    engine2.scheduler.schedule()
+    assert traces2[-1]["swap_out_count"] == 1
+    assert traces2[-1]["swap_out_saved_bytes"] == 6 * 16
+    assert traces2[-1]["swap_out_bytes"] == 2 * 16
+    assert req_b.page_table == [5, 3]
+    hook2.copy_stream.synchronize()
+    assert torch.equal(gpu_kv[5], exp_b0)
+    assert torch.equal(gpu_kv[3], exp_b1)
+    # B2p keeps host slots for repeat-preempt reuse, so 2nd preempt copies 0 bytes.
+    assert hook2.num_free_host_slots == 1  # 2 for req_b + 1 proactive for req_a
+    engine2.scheduler.trigger_preempt = True
+    engine2.scheduler.schedule()
+    assert traces2[-1]["swap_out_count"] == 1
+    assert traces2[-1]["swap_out_bytes"] == 0
+    assert traces2[-1]["swap_out_saved_bytes"] == 8 * 16
+    assert engine2.scheduler.abort_request(req_b.req_id) is True
+    assert hook2.num_free_host_slots == 3
+    engine2.scheduler.kv_cache_manager.free(req_a)
+    assert hook2.num_free_host_slots == 4
+
+    # 3) Case Fallback: insufficient host slots falls back cleanly to vanilla preempt
+    hook_small = dc.DiffulexKvSwapHook(
+        FakeEngine(4, gpu_kv),
+        host_slots=1,
+        page_size=4,
+        page_bytes=64,
+        gpu_layers=[(gpu_kv, gpu_kv)],
+        host_layers=[(host_kv, host_kv)],
+        copy_stream=dc.KvCopyStream(),
+        writeback_watermark=0.0,
+    )
+    hook_small.install()
+    req_fb = FakeReq(30, [BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.IN_CACHE, BlockStatus.ACTIVE], 6)
+    hook_small._scheduler.kv_cache_manager.allocate(req_fb, 2)
+    hook_small._scheduler.preempt(req_fb)
+    assert req_fb.status == ReqStatus.WAITING
+    assert req_fb._resume_prefill_until == 6
+    assert hook_small.num_free_host_slots == 1
+
+
 def main() -> int:
     test_engine_views_and_lifecycle()
     test_step_batch_adapter_prepares_runner()
@@ -1102,6 +1396,8 @@ def main() -> int:
     test_offload_invalidates_reused_page()
     test_offload_free_keeps_shared_page()
     test_offload_hook_traces_steps()
+    test_request_view_fast_path_matches_full_scan()
+    test_swap_hook_b2_and_b2p_zero_recompute()
     print("python bindings ok")
     return 0
 

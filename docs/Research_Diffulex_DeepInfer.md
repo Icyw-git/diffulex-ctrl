@@ -329,4 +329,26 @@ sidecar 的 `trace` 回调已提供 schedule/plan/copy 分段 wall time 与计�
 5. 任一阶段出现输出不一致、host slot 泄漏、页表悬空或无法解释的带宽回退，
    停止扩展并先修正确性。
 
+### 7.7 RTX 4090 M4 实测基线记录（2026-12-16）
+
+* **硬件与模型**：单卡 RTX 4090 (24 GB)，`Gen-Verse/TraDo-4B-Instruct`（`sdar` 架构，36 层，8 KV heads，`page_size=32`，`block_size=4`，`buffer_size=1`，4.5 MiB/页），配置见 `bench/m4/trado4b.yaml`。
+* **4K 基线对照（`num_pages=2114`，`warmup=1`，3 次重复中位数）**：
+  * `c=1`：`b0` 37.50 tok/s / `44.49 ms`；`b1p`（纯规划）39.28 tok/s / `42.25 ms`；`b1`（含 589.5 MiB D2H）37.76 tok/s / `44.86 ms`（+0.8%）。全部 3/3 逐 token `identical`，`host_slots` 528/528 零泄漏。
+  * `c=8`：`b0` 121.09 tok/s / `65.60 ms`；`b1p` 123.24 tok/s / `65.41 ms`；`b1`（含 2,376 MiB D2H）118.00 tok/s / `67.49 ms`（+2.9%）。全部 3/3 `identical`，528/528 零泄漏。
+* **4K 受限显存压测（`num_pages` 压到 80%=1691 / 60%=1268 / 40%=846，`c=8, 16`，`host_slots=2048`）**：
+  * `p80% c=16` 触发真实抢占 `preempt=1`（重算 `4,164` tokens）；`b0` 与 `b1` 输出 `identical`，`host_slots` 2048/2048 零泄漏。
+  * 暴露出 B1 的**无条件写回税**：`p80%/p60% c=16` 下 `b1` 搬运了 9.4–9.8 GiB D2H 但 `pf=0.0 MiB`，吞吐下降 11%–16%；`p40%` 并发从 16 拆成 6+6+4 波次串行化，吞吐从 134.10 跌至 94.38 tok/s（-29.6%）。
+* **8K / 16K 长上下文（`num_pages=1024`，预留激活显存，`c=1`）**：
+  * `8K`：`b0` prefill/重算 `785.0 ms`（KV 1,165.5 MiB，估算 H2D ~50 ms，**~16×**）；`b1p` `plan=910 us`，`b1` `decode=48.40 ms`（+1.8%）。
+  * `16K`：`b0` prefill/重算 `2,222.2 ms`（KV 2,313.0 MiB，估算 H2D ~98 ms，**~23×**）；`b1p` `plan=1865 us`，`b1` `decode=60.35 ms`（+3.6%）。全部 `identical`，2048/2048 零泄漏。
+* **三点核心推论**：(1) 4K→16K 重算代价二次膨胀到 15×–23×；(2) B1 异步 DMA 几乎完全被 MultiBD 宽步长（45–60 ms）掩盖，主要额外开销来自无水位控制的写回和 `request_view` 的全块列表扫描；(3) 需要进入 **B2**，将"只写不换"改为"水位门控 + 抢占换出到 Host DRAM + 再准入异步 H2D 预取免重算"。
+
+## 8. M5 / B2：抢占换出与水位预写回（已实现，待 4090 对决实测）
+
+* **组件**：`DiffulexKvSwapHook`（`python/diffulex_ctrl/diffulex_offload.py`）与增强后的 `KvCopyStream.submit_d2h` / `submit_h2d`（`python/diffulex_ctrl/runtime.py`）。
+* **两种工作模式**（接入 `bench/gpu_m4_experiment.py`）：
+  * **`b2`（`writeback_watermark=0.0`）**：无压零搬运开销；仅在 `scheduler.preempt(req)` 发生时，用 `submit_d2h(wait_compute_first=True, block_compute_after=True)` 把该请求已提交的 `IN_CACHE` 页换出到逻辑主机页槽并保存块状态；再准入时分配新 GPU 页，走 `submit_h2d(block_compute_after=True)` 异步回填，恢复 `DECODING` 状态与 `num_cached_tokens`，跳过整条 prefill 重算，H2D 完成后自动释放主机页槽。
+  * **`b2p`（`writeback_watermark > 0.0`，默认 `0.25`）**：在 `b2` 基础上，当空闲 KV 页比例低于水位时，每步从 `running_reqs` 尾部最多取 2 个候选抢占请求异步后台写回（`block_compute_after=False`，隐藏在 MultiBD decode 中）；真正被抢占时仅增量拷贝新增已提交页，并在主机槽不足时自动回收未换出请求的主动副本。
+* **Python 控制面优化**：`request_view` 与 `_in_cache_prefix_len` 利用 `dllm_block_buffer` 首块编号做 O(1) 前缀快速路径；`KvCopyStream.submit_layers` 将 `_coalesce` 与层列表构建提到循环外只执行一次，零传输步直接跳过 CUDA 事件同步。
+
 构建、测试与对拍命令见仓库根目录 `README.md`。

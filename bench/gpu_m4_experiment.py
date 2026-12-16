@@ -4,6 +4,8 @@ Variants:
   b0   original Diffulex, no KV sidecar.
   b1   sidecar with real writeback/prefetch copies.
   b1p  sidecar planning only; host transfers are skipped to isolate planner cost.
+  b2   swap-on-preempt to pinned host DRAM + async H2D swap-in (0 recompute).
+  b2p  b2 + proactive watermark tail-victim background D2H writeback.
 
 One process loads the model once, then runs the configured context/concurrency
 matrix. Steps and run summaries are written as JSONL so they can be compared
@@ -53,6 +55,12 @@ TRACE_FIELDS = (
     "demand_pages",
     "shortfall_pages",
     "host_slots_free",
+    "swap_out_count",
+    "swap_in_count",
+    "swap_out_bytes",
+    "swap_in_bytes",
+    "swap_out_saved_bytes",
+    "proactive_wb_bytes",
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -81,6 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "host_slots": -1,
         "host_slots_ratio": 0.25,
         "copy_stream": True,
+        "writeback_watermark": 0.25,
     },
     "matrix": {
         "context_lens": [4096],
@@ -232,6 +241,10 @@ class RunRecorder:
             "free_pages": len(manager.free_page_ids),
             "used_pages": len(manager.used_page_ids),
             "new_tokens": sum(int(req.new_tokens) for req in reqs),
+            "actual_prefill_tokens": sum(
+                int(getattr(req, "_last_execution_prefill_tokens", 0) or 0)
+                for req in reqs
+            ),
             "preempt_count": self._preempt_count,
             "preempt_delta": self._preempt_count - self._prev_preempt,
             "recompute_tokens": self._recompute_tokens,
@@ -285,6 +298,9 @@ def summarize(
         "prefill_cuda_p50_ms": percentile(cuda_prefill, 0.50) / 1000.0,
         "preempt_count": rows[-1]["preempt_count"] if rows else 0,
         "recompute_tokens": rows[-1]["recompute_tokens"] if rows else 0,
+        "actual_prefill_tokens": sum(
+            row["actual_prefill_tokens"] or 0 for row in rows
+        ),
         "writeback_bytes": sum(row["writeback_bytes"] or 0 for row in rows),
         "prefetch_bytes": sum(row["prefetch_bytes"] or 0 for row in rows),
         "writeback_segments": sum(
@@ -292,6 +308,16 @@ def summarize(
         ),
         "prefetch_segments": sum(
             row["prefetch_segments"] or 0 for row in rows
+        ),
+        "swap_out_count": sum(row["swap_out_count"] or 0 for row in rows),
+        "swap_in_count": sum(row["swap_in_count"] or 0 for row in rows),
+        "swap_out_bytes": sum(row["swap_out_bytes"] or 0 for row in rows),
+        "swap_in_bytes": sum(row["swap_in_bytes"] or 0 for row in rows),
+        "swap_out_saved_bytes": sum(
+            row["swap_out_saved_bytes"] or 0 for row in rows
+        ),
+        "proactive_wb_bytes": sum(
+            row["proactive_wb_bytes"] or 0 for row in rows
         ),
         "max_shortfall_pages": max(
             (row["shortfall_pages"] or 0 for row in rows), default=0
@@ -341,6 +367,32 @@ def install_offload(
         )
     host_layers = dc.allocate_host_layers(gpu_layers, host_slots)
     copy_stream = dc.KvCopyStream() if config["offload"]["copy_stream"] else None
+    if variant in ("b2", "b2p"):
+        watermark = (
+            float(config["offload"].get("writeback_watermark", 0.25))
+            if variant == "b2p"
+            else 0.0
+        )
+        hook = dc.DiffulexKvSwapHook(
+            engine,
+            host_slots=host_slots,
+            page_size=page_size,
+            page_bytes=page_bytes,
+            gpu_layers=gpu_layers,
+            host_layers=host_layers,
+            copy_stream=copy_stream,
+            writeback_watermark=watermark,
+            trace=recorder.trace,
+        )
+        hook.install()
+        print(
+            f"swap variant={variant} watermark={watermark:.2f} "
+            f"host_slots={host_slots} host_bytes={host_slots * page_bytes / 2**30:.2f}GiB "
+            f"page_bytes={page_bytes}",
+            flush=True,
+        )
+        return host_slots, hook
+
     offload = dc.DiffulexKvOffload(
         num_pages=int(engine.config.num_pages),
         page_size=page_size,
@@ -456,9 +508,13 @@ def run_matrix(
                                 ),
                                 "host_slots": host_slots_used,
                                 "host_slots_free_end": (
-                                    hook.offload.num_free_host_slots
-                                    if hook is not None
-                                    else None
+                                    hook.num_free_host_slots
+                                    if hasattr(hook, "num_free_host_slots")
+                                    else (
+                                        hook.offload.num_free_host_slots
+                                        if hook is not None
+                                        else None
+                                    )
                                 ),
                             }
                         )
@@ -562,11 +618,16 @@ def dry_run(config: dict[str, Any], variant: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--variant", choices=("b0", "b1", "b1p"), default="b1")
+    parser.add_argument(
+        "--variant",
+        choices=("b0", "b1", "b1p", "b2", "b2p"),
+        default="b1",
+    )
     parser.add_argument("--model")
     parser.add_argument("--num-pages", type=int)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--host-slots", type=int)
+    parser.add_argument("--watermark", type=float)
     parser.add_argument("--context-lens", nargs="+", type=int)
     parser.add_argument("--concurrencies", nargs="+", type=int)
     parser.add_argument("--repeats", type=int)
@@ -585,6 +646,8 @@ def main() -> int:
     config = load_config(args.config)
     if args.model:
         config["model"] = args.model
+    if args.watermark is not None:
+        config["offload"]["writeback_watermark"] = args.watermark
     if args.context_lens:
         config["matrix"]["context_lens"] = args.context_lens
     if args.concurrencies:
