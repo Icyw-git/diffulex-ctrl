@@ -411,6 +411,170 @@ def run_real_diffulex_preempt_swap(watermark: float, *, unified: bool = False) -
     return step
 
 
+def run_real_diffulex_tiered_l2_and_lookahead(enable_lookahead: bool) -> int:
+    from diffulex.sampling_params import SamplingParams
+
+    config = reference_config("basic")
+    config.kv_cache_layout = "unified"
+    config.enable_prefix_caching = True
+    config.page_size = 4
+    config.block_size = 4
+    config.buffer_size = 2
+    config.num_pages = 14
+    config.max_num_reqs = 2
+    page_size = config.page_size
+
+    scheduler = scheduler_module.MultiBDScheduler(config)
+    kv_cache = torch.zeros((2, 2, config.num_pages, page_size, 2, 4), dtype=torch.int32)
+    orig_free = scheduler.kv_cache_manager.free
+
+    def scramble_on_free(req):
+        pages = list(req.page_table)
+        result = orig_free(req)
+        for pid in pages:
+            if scheduler.kv_cache_manager.pages[pid].ref_count == 0:
+                kv_cache[:, :, pid].fill_(-777)
+        return result
+
+    scheduler.kv_cache_manager.free = scramble_on_free
+
+    host_slots = 32
+    unified_host_kv = dc.allocate_unified_host_kv(kv_cache, host_slots)
+    page_bytes = int(kv_cache[:, :, 0].numel() * kv_cache.element_size())
+    trace_records: list[dict[str, object]] = []
+
+    class Engine:
+        def __init__(self):
+            self.scheduler = scheduler
+            self.config = config
+
+    hook = dc.DiffulexTieredKvHook(
+        Engine(),
+        host_slots=host_slots,
+        page_size=page_size,
+        page_bytes=page_bytes,
+        unified_gpu_kv=kv_cache,
+        unified_host_kv=unified_host_kv,
+        copy_stream=dc.KvCopyStream(),
+        staging_pages=2,
+        enable_lookahead=enable_lookahead,
+        lookahead_headroom_pages=2,
+        trace=trace_records.append,
+    )
+    hook.install()
+
+    runner = Runner(config)
+    params = SamplingParams(max_tokens=16)
+
+    def drive_step(
+        step_idx: int,
+        committed_kv: dict[int, dict[int, torch.Tensor]],
+        track_reqs: set[int],
+        verify_before_fill=None,
+    ):
+        batch, is_prefill = scheduler.schedule()
+        for req in batch:
+            req.step()
+            req.mark_execution_prepared()
+        input_ids, _ = runner.prepare_chunked_prefill_multi_block(batch)
+        if verify_before_fill is not None:
+            verify_before_fill(batch, is_prefill, input_ids)
+        # Simulate model forward populating GPU KV for prefix/committed pages before postprocess() frees completed requests.
+        for req in batch:
+            if not req.page_table:
+                continue
+            valid_prefix = max(req.contiguous_in_cache_prefix_len, req.prefix_len if req.is_prefilling else 0)
+            for pos in range(valid_prefix):
+                pid = req.page_table[pos // page_size]
+                off = pos % page_size
+                if kv_cache[0, 0, pid, off, 0, 0].item() <= 0:
+                    kv_cache[0, :, pid, off].fill_(10000 + req.token_ids[pos])
+                    kv_cache[1, :, pid, off].fill_(20000 + req.token_ids[pos])
+            if req.req_id in track_reqs and valid_prefix >= 16:
+                for p in range(4):
+                    committed_kv.setdefault(req.req_id, {})[p] = kv_cache[:, :, req.page_table[p]].clone()
+        scheduler.postprocess(batch, make_output(batch, step_idx))
+        for req in batch:
+            if not req.page_table:
+                continue
+            in_cache = req.contiguous_in_cache_prefix_len
+            for pos in range(in_cache):
+                pid = req.page_table[pos // page_size]
+                off = pos % page_size
+                if kv_cache[0, 0, pid, off, 0, 0].item() <= 0:
+                    kv_cache[0, :, pid, off].fill_(10000 + req.token_ids[pos])
+                    kv_cache[1, :, pid, off].fill_(20000 + req.token_ids[pos])
+            if req.req_id in track_reqs and in_cache >= 16:
+                for p in range(4):
+                    committed_kv.setdefault(req.req_id, {})[p] = kv_cache[:, :, req.page_table[p]].clone()
+        return batch, is_prefill, input_ids
+
+    # Turn 1: run 4 distinct 16-token sessions serially (overwrites all 14 L1 GPU pages).
+    step = 0
+    saved_session0_kv: dict[int, dict[int, torch.Tensor]] = {}
+    session0_prompt = list(range(101, 117))
+    prompts_t1 = [
+        session0_prompt,
+        list(range(201, 217)),
+        list(range(301, 317)),
+        list(range(351, 367)),
+    ]
+    session0_req = None
+    for idx, p in enumerate(prompts_t1):
+        req = request_module.MultiBDReq(p, params)
+        req.page_size = page_size
+        if idx == 0:
+            session0_req = req
+        scheduler.add(req)
+        while not scheduler.is_finished():
+            _, _, _ = drive_step(step, saved_session0_kv, {session0_req.req_id})
+            step += 1
+        hook.synchronize()
+
+    assert len(saved_session0_kv[session0_req.req_id]) == 4
+    expected_s0_pages = saved_session0_kv[session0_req.req_id]
+    assert hook.l2_store.num_valid_pages() >= 12
+
+    # Turn 2: add a short filler request so lookahead runs while filler is decoding, then revisit session 0 (+4 tokens).
+    trace_records.clear()
+    filler = request_module.MultiBDReq(list(range(401, 409)), SamplingParams(max_tokens=12))
+    filler.page_size = page_size
+    s0_t2_prompt = session0_prompt + [501, 502, 503, 504]  # 20 tokens -> 4 cached L2 pages + 1 uncached new page
+    s0_t2 = request_module.MultiBDReq(s0_t2_prompt, SamplingParams(max_tokens=16))
+    s0_t2.page_size = page_size
+    if enable_lookahead:
+        # Step 0 admits `filler` only (max_num_reqs=1 queues s0_t2 while filler decodes)
+        config.max_num_reqs = 1
+        scheduler.max_num_reqs = 1
+        scheduler.add(filler)
+        scheduler.add(s0_t2)
+    else:
+        scheduler.add(s0_t2)
+
+    s0_t2_admitted_q_len = None
+
+    def verify_s0_t2_restored(batch, is_prefill, input_ids):
+        nonlocal s0_t2_admitted_q_len
+        if s0_t2 in batch and s0_t2_admitted_q_len is None:
+            hook.synchronize()
+            s0_t2_admitted_q_len = len(input_ids)
+            for p in range(4):
+                assert torch.equal(kv_cache[:, :, s0_t2.page_table[p]], expected_s0_pages[p])
+
+    while not scheduler.is_finished():
+        batch, is_prefill, input_ids = drive_step(step, {}, set(), verify_before_fill=verify_s0_t2_restored)
+        step += 1
+    hook.synchronize()
+
+    assert s0_t2_admitted_q_len == 4  # Only the 4 uncached new Turn-2 tokens ran prefill!
+    if enable_lookahead:
+        assert sum(r["lookahead_hit_pages"] for r in trace_records) == 4
+    else:
+        assert sum(r["l2_hit_pages"] for r in trace_records) == 4
+    assert hook.l2_store.num_pinned_slots() == 0
+    return step
+
+
 def main() -> int:
     for scenario in ("basic", "shared", "padded"):
         config = reference_config(scenario)
@@ -427,6 +591,9 @@ def main() -> int:
                 f"real diffulex preempt swap ok: unified={unified} "
                 f"watermark={watermark} {steps} steps"
             )
+    for lookahead in (False, True):
+        steps = run_real_diffulex_tiered_l2_and_lookahead(lookahead)
+        print(f"real diffulex tiered l2 ok: lookahead={lookahead} {steps} steps")
     return 0
 
 

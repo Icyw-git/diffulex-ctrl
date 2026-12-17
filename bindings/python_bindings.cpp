@@ -10,6 +10,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include "diffulex_ctrl/l2_prefix_store.hpp"
 #include "diffulex_ctrl/scheduler.hpp"
 #include "diffulex_ctrl/step_batch_plan.hpp"
 
@@ -23,6 +24,9 @@ using diffulex_ctrl::KvPlanConfig;
 using diffulex_ctrl::KvPrefetchPlanner;
 using diffulex_ctrl::KvRequestView;
 using diffulex_ctrl::KvSegment;
+using diffulex_ctrl::L2InsertPlan;
+using diffulex_ctrl::L2MatchResult;
+using diffulex_ctrl::L2PrefixStore;
 using diffulex_ctrl::ReqId;
 using diffulex_ctrl::RequestState;
 using diffulex_ctrl::RequestUpdate;
@@ -517,4 +521,41 @@ PYBIND11_MODULE(diffulex_ctrl_core, m) {
       .def("is_finished", &Engine::is_finished)
       .def("num_free_pages", &Engine::num_free_pages)
       .def("num_free_host_slots", &Engine::num_free_host_slots);
+
+  py::class_<L2MatchResult>(m, "L2MatchResult")
+      .def_readonly("matched_pages", &L2MatchResult::matched_pages)
+      .def_readonly("host_slots", &L2MatchResult::host_slots)
+      .def_readonly("hashes", &L2MatchResult::hashes);
+
+  py::class_<L2InsertPlan>(m, "L2InsertPlan")
+      .def_readonly("page_indices", &L2InsertPlan::page_indices)
+      .def_readonly("host_slots", &L2InsertPlan::host_slots)
+      .def_readonly("already_cached", &L2InsertPlan::already_cached)
+      .def_readonly("evicted", &L2InsertPlan::evicted);
+
+  py::class_<L2PrefixStore>(m, "L2PrefixStore")
+      .def(py::init<int, int>(), py::arg("capacity"), py::arg("page_size"))
+      .def("hash_token_pages", &L2PrefixStore::hash_token_pages,
+           py::call_guard<py::gil_scoped_release>())
+      .def("match_prefix", &L2PrefixStore::match_prefix, py::arg("token_ids"),
+           py::arg("pin_hits") = false,
+           py::call_guard<py::gil_scoped_release>())
+      .def("reserve_insert", &L2PrefixStore::reserve_insert,
+           py::arg("token_ids"), py::arg("max_full_pages"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("commit_insert", &L2PrefixStore::commit_insert,
+           py::call_guard<py::gil_scoped_release>())
+      .def("abort_insert", &L2PrefixStore::abort_insert,
+           py::call_guard<py::gil_scoped_release>())
+      .def("unpin", &L2PrefixStore::unpin,
+           py::call_guard<py::gil_scoped_release>())
+      .def("clear", &L2PrefixStore::clear)
+      .def("capacity", &L2PrefixStore::capacity)
+      .def("page_size", &L2PrefixStore::page_size)
+      .def("num_valid_pages", &L2PrefixStore::num_valid_pages)
+      .def("num_free_slots", &L2PrefixStore::num_free_slots)
+      .def("num_pinned_slots", &L2PrefixStore::num_pinned_slots)
+      .def("hit_pages", &L2PrefixStore::hit_pages)
+      .def("miss_pages", &L2PrefixStore::miss_pages)
+      .def("evicted_pages", &L2PrefixStore::evicted_pages);
 }

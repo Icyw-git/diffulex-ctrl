@@ -1507,6 +1507,249 @@ def test_unified_swap_hook_reversed_and_fragmented_pages() -> None:
     assert hook.num_free_host_slots == 8
 
 
+def test_l2_prefix_store_cpp() -> None:
+    store = dc.L2PrefixStore(3, 4)
+    seq_a = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    hashes = store.hash_token_pages(seq_a)
+    assert len(hashes) == 2
+
+    ins_a = store.reserve_insert(seq_a, 2)
+    assert ins_a.page_indices == [0, 1]
+    assert store.num_pinned_slots() == 2
+    store.commit_insert(ins_a.host_slots)
+    assert store.num_valid_pages() == 2
+    assert store.num_free_slots() == 1
+    assert store.num_pinned_slots() == 0
+
+    hit = store.match_prefix(seq_a, pin_hits=True)
+    assert hit.matched_pages == 2
+    assert store.num_pinned_slots() == 2
+
+    seq_b = [11, 12, 13, 14, 15, 16, 17, 18]
+    ins_b = store.reserve_insert(seq_b, 2)
+    assert len(ins_b.page_indices) == 1  # only 1 unpinned slot left
+    store.commit_insert(ins_b.host_slots)
+
+    store.unpin(hit.host_slots)
+    assert store.num_pinned_slots() == 0
+    # Touch seq_a so seq_b becomes LRU victim when seq_c arrives.
+    assert store.match_prefix(seq_a, pin_hits=False).matched_pages == 2
+    ins_c = store.reserve_insert([21, 22, 23, 24], 1)
+    assert ins_c.evicted == 1
+    store.commit_insert(ins_c.host_slots)
+    assert store.match_prefix(seq_b, pin_hits=False).matched_pages == 0
+    assert store.match_prefix(seq_a, pin_hits=False).matched_pages == 2
+    assert store.hit_pages() > 0
+
+
+def test_tiered_kv_hook_l2_and_lookahead() -> None:
+    try:
+        import torch
+    except ImportError:
+        return
+    from collections import deque
+    from enum import Enum
+
+    class ReqStatus(Enum):
+        WAITING = 0
+        PENDING = 1
+        PREFILLING = 2
+        DECODING = 3
+        FINISHED = 4
+
+    class BlockStatus(Enum):
+        ACTIVE = 0
+        TO_CACHE = 1
+        IN_CACHE = 2
+        DUMMY = 3
+
+    class Page:
+        def __init__(self, pid: int):
+            self.page_id = pid
+            self.ref_count = 0
+            self.hash = -1
+            self.token_ids: list[int] = []
+
+        def update(self, h: int, toks: list[int]):
+            self.hash = h
+            self.token_ids = list(toks)
+
+        def reset(self):
+            self.ref_count = 1
+            self.hash = -1
+            self.token_ids = []
+
+    class Manager:
+        def __init__(self, num_pages: int, page_size: int, gpu_kv):
+            self.page_size = page_size
+            self.enable_prefix_caching = True
+            self.pages = [Page(i) for i in range(num_pages)]
+            self.hash_to_page_id: dict[int, int] = {}
+            self.free_page_ids = deque(range(num_pages))
+            self.used_page_ids: set[int] = set()
+            self.gpu_kv = gpu_kv
+
+        def _allocate_page(self, pid: int) -> Page:
+            p = self.pages[pid]
+            if p.hash != -1 and self.hash_to_page_id.get(p.hash) == pid:
+                del self.hash_to_page_id[p.hash]
+            p.reset()
+            self.free_page_ids.remove(pid)
+            self.used_page_ids.add(pid)
+            return p
+
+        def can_allocate(self, req) -> bool:
+            return len(self.free_page_ids) >= req.num_pages
+
+        def can_append(self, req) -> bool:
+            return len(self.free_page_ids) >= 0
+
+        def allocate(self, req) -> None:
+            raise AssertionError("fast_allocate should handle allocate()")
+
+        def free(self, req) -> None:
+            for pid in reversed(req.page_table):
+                p = self.pages[pid]
+                p.ref_count -= 1
+                if p.ref_count == 0:
+                    self.used_page_ids.remove(pid)
+                    self.free_page_ids.append(pid)
+                    self.gpu_kv[:, :, pid].fill_(-888)
+            req.page_table.clear()
+
+    class Block:
+        def __init__(self, bid: int, status: BlockStatus):
+            self.block_id = bid
+            self.status = status
+
+        @property
+        def is_in_cache(self) -> bool:
+            return self.status == BlockStatus.IN_CACHE
+
+        def in_cache(self):
+            self.status = BlockStatus.IN_CACHE
+
+    def make_req(req_id: int, prefix_tokens: list[int], total_tokens: list[int], page_size: int = 4, block_size: int = 2):
+        n_blocks = len(prefix_tokens) // block_size
+        blocks = [Block(i, BlockStatus.ACTIVE) for i in range(n_blocks + 1)]
+        num_pages = (len(total_tokens) + page_size - 1) // page_size
+        return SimpleNamespace(
+            req_id=req_id,
+            token_ids=list(total_tokens),
+            prefix_len=len(prefix_tokens),
+            is_padded=False,
+            block_size=block_size,
+            page_size=page_size,
+            num_pages=num_pages,
+            page=lambda idx, toks=total_tokens, ps=page_size: toks[idx * ps : (idx + 1) * ps],
+            page_table=[],
+            page_cache_missed=[],
+            num_cached_tokens=0,
+            _resume_prefill_until=0,
+            dllm_blocks=blocks,
+            dllm_block_buffer=SimpleNamespace(dllm_blocks=blocks[n_blocks:]),
+            status=ReqStatus.WAITING,
+            status_history=[ReqStatus.WAITING],
+            contiguous_in_cache_prefix_len=0,
+            cache_len=0,
+            num_pages_with_seq_len=lambda sl, ps=page_size: (sl + ps - 1) // ps,
+        )
+
+    class Sched:
+        def __init__(self, manager: Manager):
+            self.kv_cache_manager = manager
+            self.running_reqs = []
+            self.waiting_reqs = []
+            self.max_num_reqs = 10
+
+        def schedule(self):
+            scheduled = []
+            while (
+                self.waiting_reqs
+                and len(self.running_reqs) < self.max_num_reqs
+                and self.kv_cache_manager.can_allocate(self.waiting_reqs[0])
+            ):
+                req = self.waiting_reqs.pop(0)
+                self.kv_cache_manager.allocate(req)
+                req.status = ReqStatus.PENDING
+                req.status_history.append(ReqStatus.PENDING)
+                self.running_reqs.append(req)
+                scheduled.append(req)
+            if scheduled:
+                return scheduled, True
+            return list(self.running_reqs), False
+
+    gpu_kv = torch.zeros((2, 2, 10, 4, 2, 2), dtype=torch.int32)
+    host_kv = dc.allocate_unified_host_kv(gpu_kv, host_slots=8)
+    mgr = Manager(10, 4, gpu_kv)
+    sched = Sched(mgr)
+    engine = SimpleNamespace(scheduler=sched, config=SimpleNamespace(num_pages=10))
+    traces: list[dict[str, object]] = []
+    hook = dc.DiffulexTieredKvHook(
+        engine,
+        host_slots=8,
+        page_size=4,
+        page_bytes=2 * 2 * 4 * 2 * 2 * 4,
+        unified_gpu_kv=gpu_kv,
+        unified_host_kv=host_kv,
+        copy_stream=dc.KvCopyStream(),
+        staging_pages=2,
+        enable_lookahead=True,
+        lookahead_headroom_pages=2,
+        trace=traces.append,
+    )
+    hook.install()
+
+    # Turn 1: req1 (3 pages = 12 tokens), populate GPU KV, commit blocks, free -> writes L2.
+    toks1 = list(range(100, 112))
+    req1 = make_req(1, toks1, toks1 + [99, 99])
+    sched.waiting_reqs.append(req1)
+    sched.schedule()
+    for p, pid in enumerate(req1.page_table[:3]):
+        gpu_kv[:, :, pid] = (
+            torch.arange(2 * 2 * 4 * 2 * 2, dtype=torch.int32).reshape(2, 2, 4, 2, 2) + (p + 1) * 100
+        )
+    exp_req1 = [gpu_kv[:, :, pid].clone() for pid in req1.page_table[:3]]
+    for b in req1.dllm_blocks[:6]:
+        b.in_cache()
+    req1.contiguous_in_cache_prefix_len = 12
+    sched.running_reqs.remove(req1)
+    mgr.free(req1)  # scrambles gpu_kv to -888 and writes to L2
+    hook.synchronize()
+    assert hook.l2_store.num_valid_pages() == 3
+
+    # Evict L1 by allocating req_evict across 10 pages, then free it.
+    req_ev = make_req(2, list(range(500, 540)), list(range(500, 540)))
+    sched.waiting_reqs.append(req_ev)
+    sched.schedule()
+    sched.running_reqs.remove(req_ev)
+    mgr.free(req_ev)
+
+    # Turn 2: cap max_num_reqs=1 so req1_t2 waits while req3 decodes, triggering lookahead prefetch!
+    sched.max_num_reqs = 1
+    req3 = make_req(3, list(range(600, 608)), list(range(600, 608)))
+    sched.waiting_reqs.append(req3)
+    sched.schedule()
+    # Now req3 is running; add req1_turn2 (exact 100% prefix hit on toks1 -> must promote to DECODING)
+    req1_t2 = make_req(4, toks1, toks1 + [99, 99])
+    sched.waiting_reqs.append(req1_t2)
+    sched.schedule()  # decode step for req3 -> launches lookahead prefetch for req1_t2!
+    assert traces[-1]["lookahead_prefetch_bytes"] == 3 * hook.page_bytes
+
+    # Finish req3 so req1_t2 admits cleanly via lookahead hit!
+    sched.running_reqs.remove(req3)
+    mgr.free(req3)
+    admitted, is_prefill = sched.schedule()
+    assert admitted == [req1_t2]
+    assert is_prefill is False  # 100% unpadded prompt hit promotes to DECODING
+    assert req1_t2.status == ReqStatus.DECODING
+    assert traces[-1]["lookahead_hit_pages"] == 3
+    hook.synchronize()
+    for p, pid in enumerate(req1_t2.page_table[:3]):
+        assert torch.equal(gpu_kv[:, :, pid], exp_req1[p])
+    assert hook.l2_store.num_pinned_slots() == 0
+
+
 def main() -> int:
     test_engine_views_and_lifecycle()
     test_step_batch_adapter_prepares_runner()
@@ -1532,6 +1775,8 @@ def main() -> int:
     test_request_view_fast_path_matches_full_scan()
     test_swap_hook_b2_and_b2p_zero_recompute()
     test_unified_swap_hook_reversed_and_fragmented_pages()
+    test_l2_prefix_store_cpp()
+    test_tiered_kv_hook_l2_and_lookahead()
     print("python bindings ok")
     return 0
 

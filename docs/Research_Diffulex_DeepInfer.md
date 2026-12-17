@@ -350,5 +350,20 @@ sidecar 的 `trace` 回调已提供 schedule/plan/copy 分段 wall time 与计�
   * **`b2`（`writeback_watermark=0.0`）**：无压零搬运开销；仅在 `scheduler.preempt(req)` 发生时，用 `submit_d2h(wait_compute_first=True, block_compute_after=True)` 把该请求已提交的 `IN_CACHE` 页换出到逻辑主机页槽并保存块状态；再准入时分配新 GPU 页，走 `submit_h2d(block_compute_after=True)` 异步回填，恢复 `DECODING` 状态与 `num_cached_tokens`，跳过整条 prefill 重算，H2D 完成后自动释放主机页槽。
   * **`b2p`（`writeback_watermark > 0.0`，默认 `0.25`）**：在 `b2` 基础上，当空闲 KV 页比例低于水位时，每步从 `running_reqs` 尾部最多取 2 个候选抢占请求异步后台写回（`block_compute_after=False`，隐藏在 MultiBD decode 中）；真正被抢占时仅增量拷贝新增已提交页，并在主机槽不足时自动回收未换出请求的主动副本。
 * **Python 控制面优化**：`request_view` 与 `_in_cache_prefix_len` 利用 `dllm_block_buffer` 首块编号做 O(1) 前缀快速路径；`KvCopyStream.submit_layers` 将 `_coalesce` 与层列表构建提到循环外只执行一次，零传输步直接跳过 CUDA 事件同步。
+* **B2.1 连续分块 PCIe DMA（`f10398d`）**：针对 Diffulex `KVCacheManager.free()` 逆序放回导致重新分配页号呈逆序/散落的问题，在 `KvCopyStream` 中加入 `submit_unified_d2h` / `submit_unified_h2d`，在 HBM 内聚散到 32 页 staging 后执行整块连续 PCIe DMA，同时将 `b2p` 预写回收敛为单尾请求（`proactive_max_victims=1`）。RTX 4090 实测：
+  * `4K (c=16, 1691页, preempt=1)`：Swap-In 步耗时从 `219.6–280.1 ms` 降至 `95.2–96.0 ms`；`b2` 端到端 `124.02 tok/s`（`b0` 为 `121.90`），前 116 生成 token 与 `b0` 零差异（`b2` 因省掉 1 步重算 NFE 多生成 4 token）。
+  * `8K (c=4, 1036页, preempt=1)`：`b0` `48.11 tok/s (8.15s)` → `b2` **`51.13 tok/s (7.67s, +6.3%)`**、`b2p` **`51.02 tok/s (7.68s, +6.0%)`**，且 `b2p` 达到 **100.0% 命中（1,158.2 MiB 零浪费）**，抢占当步耗时腰斩（`115.5 → 58.7 ms`）。
+  * `8K (c=8, 1030页, max_nfe=128, preempt=2)`：`b0` `51.08 tok/s (20.05s, 重算 16,452 tok)` → `b2` **`55.89 tok/s (18.32s, +9.4%)`**、`b2p` **`55.09 tok/s (18.59s)`**（100% 命中、仅 0.6 MiB 尾页补充）。`preempt=0` 时 `b2` 与 `b0` 持平（`46.32` vs `46.21 tok/s`，零无压开销）。
+
+## 9. B3：C++ `L2PrefixStore` + 分层 GPU↔DRAM KV Cache + MultiBD Lookahead Prefetch
+
+纯抢占救火（B2.1）在单轮短解码中受 Amdahl 定律限制（重算占比仅 3%–18%）。**B3** 将已有 Unified 连续 DMA 与 C++17 `xxhash64` 升级为面向多轮对话 / 长前缀复用的分层 KV 缓存：
+
+* **C++ `L2PrefixStore`（`include/diffulex_ctrl/l2_prefix_store.hpp`, `src/l2_prefix_store.cpp`）**：基于 Diffulex 链式 xxh64 哈希与精确 token 切片校验，维护带 `pin_count` 保护与 O(1) LRU 淘汰的 Host DRAM 逻辑页索引；异步 `reserve_insert -> commit_insert / abort_insert` 与 `match_prefix(..., pin_hits=True) -> unpin` 保证在途 DMA 绝不被覆盖或淘汰。
+* **`DiffulexTieredKvHook`（`python/diffulex_ctrl/tiered_kv.py`）**：
+  * **C++ 快速分配与哈希**：以单次 C++ `hash_token_pages` 和 O(1) `popleft` 替换 Python 逐页 `xxhash` 与线性查找（消除 8K/16K 准入 `~70 ms` 控制面抖动）。
+  * **L2 Writeback / Restore（`b3`）**：请求释放时把已提交的 `IN_CACHE` 整页异步写入 L2 Host DRAM；GPU L1 被挤出后再准入时从 L2 异步 H2D 拉回缺失前缀并跳过整条 prefill（若整条 prompt 100% 命中直接推进 `DECODING`）。
+  * **MultiBD 步间 Lookahead Prefetch（`b3p`）**：当 `waiting_reqs[0]` 排队而 `running_reqs` 正在执行 MultiBD 宽步长 decode 时，利用预留 headroom 后的空闲显存页提前把下一请求在 L2 命中的 KV 异步预取入显存并藏在当前计算步后；并在 `can_allocate / can_append / preempt / abort` 安装抢占回收安全阀，确保预取绝不引发额外抢占或泄漏。
+* **对照入口**：`bench/gpu_b3_tiered_experiment.py`（Turn 1 溢出 GPU L1 后测 Turn 2 TTFT、`actual_prefill_tokens`、L1/L2/Lookahead 命中与 `buffer_size` 块宽对照）。
 
 构建、测试与对拍命令见仓库根目录 `README.md`。

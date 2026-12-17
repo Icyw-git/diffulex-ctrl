@@ -7,6 +7,9 @@ from diffulex_ctrl_core import (  # noqa: F401
     Engine,
     EngineConfig,
     KvPlanConfig,
+    L2InsertPlan,
+    L2MatchResult,
+    L2PrefixStore,
     Request,
     RequestUpdate,
     SamplingParams,
@@ -26,6 +29,7 @@ from .diffulex_offload import (  # noqa: F401
 )
 from .runtime import KvCopyStream  # noqa: F401
 from .step_batch_adapter import prepare_from_step_batch  # noqa: F401
+from .tiered_kv import DiffulexTieredKvHook  # noqa: F401
 
 __all__ = [
     "BlockInfo",
@@ -36,9 +40,13 @@ __all__ = [
     "DiffulexKvOffload",
     "DiffulexKvOffloadHook",
     "DiffulexKvSwapHook",
+    "DiffulexTieredKvHook",
     "EngineConfig",
     "KvPlanConfig",
     "KvCopyStream",
+    "L2InsertPlan",
+    "L2MatchResult",
+    "L2PrefixStore",
     "Request",
     "RequestUpdate",
     "SamplingParams",

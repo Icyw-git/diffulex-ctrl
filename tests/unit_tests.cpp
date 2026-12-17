@@ -4,6 +4,7 @@
 
 #include "diffulex_ctrl/block_allocator.hpp"
 #include "diffulex_ctrl/kv_prefetch.hpp"
+#include "diffulex_ctrl/l2_prefix_store.hpp"
 #include "diffulex_ctrl/request_state.hpp"
 #include "diffulex_ctrl/scheduler.hpp"
 #include "diffulex_ctrl/simulation.hpp"
@@ -746,6 +747,72 @@ void test_page_exhaustion_preempts() {
   CHECK(scheduler.kv_cache().num_free_pages() == scheduler.kv_cache().capacity());
 }
 
+void test_l2_prefix_store() {
+  using diffulex_ctrl::L2InsertPlan;
+  using diffulex_ctrl::L2MatchResult;
+  using diffulex_ctrl::L2PrefixStore;
+  using diffulex_ctrl::TokenId;
+  using diffulex_ctrl::TokenPageView;
+  using diffulex_ctrl::hash_page;
+
+  L2PrefixStore store(3, 4);
+  const std::vector<TokenId> seq_a = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const auto hashes = store.hash_token_pages(seq_a);
+  CHECK(hashes.size() == 2);
+  const auto h0 = hash_page(TokenPageView{seq_a.data(), 4}, std::nullopt);
+  const auto h1 = hash_page(TokenPageView{seq_a.data() + 4, 4}, h0);
+  CHECK(hashes[0] == h0 && hashes[1] == h1);
+
+  // Reserve and abort returns slots cleanly.
+  const L2InsertPlan aborted = store.reserve_insert(seq_a, 2);
+  CHECK(aborted.host_slots.size() == 2);
+  CHECK(store.num_pinned_slots() == 2);
+  store.abort_insert(aborted.host_slots);
+  CHECK(store.num_pinned_slots() == 0);
+  CHECK(store.num_free_slots() == 3);
+  CHECK(store.num_valid_pages() == 0);
+
+  // Reserve and commit seq_a (2 pages -> slots 0, 1).
+  const L2InsertPlan ins_a = store.reserve_insert(seq_a, 2);
+  CHECK(ins_a.page_indices == (std::vector<std::int32_t>{0, 1}));
+  CHECK(store.match_prefix(seq_a, false).matched_pages == 0);  // uncommitted
+  store.commit_insert(ins_a.host_slots);
+  CHECK(store.num_valid_pages() == 2);
+  CHECK(store.num_free_slots() == 1);
+  CHECK(store.num_pinned_slots() == 0);
+
+  // Duplicate insert is skipped with zero extra slots.
+  const L2InsertPlan dup = store.reserve_insert(seq_a, 2);
+  CHECK(dup.page_indices.empty());
+  CHECK(dup.already_cached == 2);
+
+  // Match and pin seq_a's 2 pages, leaving only 1 unpinned free slot (slot 2).
+  const L2MatchResult hit_a = store.match_prefix(seq_a, true);
+  CHECK(hit_a.matched_pages == 2);
+  CHECK(store.num_pinned_slots() == 2);
+
+  // Insert seq_b (2 pages) while seq_a is pinned: only 1 page fits, pinned slots protected.
+  const std::vector<TokenId> seq_b = {11, 12, 13, 14, 15, 16, 17, 18};
+  const L2InsertPlan ins_b = store.reserve_insert(seq_b, 2);
+  CHECK(ins_b.page_indices.size() == 1);
+  store.commit_insert(ins_b.host_slots);
+  CHECK(store.num_valid_pages() == 3);
+  CHECK(store.match_prefix(seq_a, false).matched_pages == 2);
+
+  // Unpin seq_a, touch seq_a (MRU), then insert seq_c -> evicts seq_b (LRU).
+  store.unpin(hit_a.host_slots);
+  CHECK(store.num_pinned_slots() == 0);
+  CHECK(store.match_prefix(seq_a, false).matched_pages == 2);
+  const std::vector<TokenId> seq_c = {21, 22, 23, 24};
+  const L2InsertPlan ins_c = store.reserve_insert(seq_c, 1);
+  CHECK(ins_c.evicted == 1);
+  store.commit_insert(ins_c.host_slots);
+  CHECK(store.match_prefix(seq_b, false).matched_pages == 0);
+  CHECK(store.match_prefix(seq_a, false).matched_pages == 2);
+  CHECK(store.match_prefix(seq_c, false).matched_pages == 1);
+  CHECK(store.num_valid_pages() + store.num_free_slots() == store.capacity());
+}
+
 }  // namespace
 
 int main() {
@@ -775,6 +842,7 @@ int main() {
   test_abort_running_request();
   test_eos_completion();
   test_page_exhaustion_preempts();
+  test_l2_prefix_store();
 
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";

@@ -10,6 +10,7 @@ add_library(diffulex_ctrl
   src/block_allocator.cpp
   src/block_buffer.cpp
   src/kv_prefetch.cpp
+  src/l2_prefix_store.cpp
   src/page_table.cpp
   src/request_state.cpp
   src/scheduler.cpp
