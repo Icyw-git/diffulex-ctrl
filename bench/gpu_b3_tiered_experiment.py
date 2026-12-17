@@ -22,6 +22,7 @@ import random
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,6 +143,10 @@ def record_step_extras(recorder: m4.RunRecorder, row: dict[str, Any]) -> dict[st
 class B3RunRecorder(m4.RunRecorder):
     """Extends RunRecorder to keep all B3 trace metrics per step."""
 
+    def begin_run(self) -> None:
+        super().begin_run()
+        self._last_raw_trace = None
+
     def trace(self, row: dict[str, Any]) -> None:
         self._trace = row
         self._last_raw_trace = row
@@ -149,6 +154,7 @@ class B3RunRecorder(m4.RunRecorder):
     def step(self) -> Any:
         reqs, is_prefill = super().step()
         record_step_extras(self, self.rows[-1])
+        self._last_raw_trace = None
         return reqs, is_prefill
 
 
@@ -197,8 +203,6 @@ def run_chunked(
     recorder: B3RunRecorder,
     hook: Any,
 ) -> tuple[Any, dict[str, Any]]:
-    from diffulex.utils.output import GenerationOutputs
-
     m4.seed_everything(seed)
     recorder.begin_run()
     all_trajectories = []
@@ -219,7 +223,7 @@ def run_chunked(
         hook.synchronize()
     recorder.finish_run()
     wall_seconds = time.perf_counter() - started
-    merged = GenerationOutputs(
+    merged = SimpleNamespace(
         trajectories=all_trajectories,
         ttft=(sum(ttfts) / len(ttfts)) if ttfts else 0.0,
     )
@@ -245,7 +249,7 @@ def run_experiment(args: argparse.Namespace) -> int:
         + int(args.gen_tokens)
         + int(args.turn_new_tokens)
         + int(args.gen_tokens)
-        + int(config["engine"].get("page_size", 32))
+        + 2 * int(config["engine"].get("page_size", 32))
     )
     kwargs = dict(config["engine"])
     kwargs["max_model_len"] = max_model_len
